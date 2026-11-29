@@ -70,6 +70,8 @@ $token = 'ci-disposable-' + [guid]::NewGuid().ToString('N')
 }
 
 $registered = $false
+$uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GeumyiServerCenter'
+$createdUninstallKey = $false
 try {
     $bin = '"' + $exe + '" --service --config "' + $config + '"'
     # Pass the complete quoted image path through the ServiceController
@@ -157,24 +159,31 @@ try {
         throw 'No-server/no-agent test config was modified unexpectedly'
     }
     Write-Host 'GSC5_DISPOSABLE_REAL_HOST_SCM_AND_AUTH_E2E_PASS'
-    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GeumyiServerCenter') {
+    if (-not [Environment]::Is64BitProcess -or (Test-Path -LiteralPath $uninstallKey)) {
         throw 'Refusing helper test with pre-existing GSC uninstall registration'
     }
+    # Create the real InstallLocation metadata read by Setup. Windows rewrites
+    # ProgramFiles when starting a process, even with an explicit environment.
+    New-Item -Path $uninstallKey -ErrorAction Stop | Out-Null
+    $createdUninstallKey = $true
+    New-ItemProperty -LiteralPath $uninstallKey -Name 'InstallLocation' -Value $install -PropertyType String -ErrorAction Stop | Out-Null
+    New-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayVersion' -Value '5.2.1' -PropertyType String -ErrorAction Stop | Out-Null
     # The already-running real service is demand-started. Run the actual
     # candidate Setup helper for an in-place same-version repair in isolation.
-    $setup = Join-Path $env:GITHUB_WORKSPACE 'GSC/ServerCenter/dist/GeumyiServerCenter-v5.2.1-Setup.exe'
+    $setup = Join-Path (Split-Path -Parent $hostExe) 'GeumyiServerCenter-v5.2.1-Setup.exe'
+    if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Matching Setup artifact missing beside Host' }
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $setup
     $info.Arguments = '--self-update'
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $info.EnvironmentVariables['ProgramFiles'] = $filesRoot
     $info.EnvironmentVariables['ProgramData'] = $dataRoot
     $configHash = (Get-FileHash -LiteralPath $config).Hash
     $aclBefore = (& $sc sdshow $service | Out-String).Trim()
     $proc = [Diagnostics.Process]::Start($info)
     if (-not $proc.WaitForExit(120000) -or $proc.ExitCode -ne 0) { throw 'Setup helper did not finish' }
     $report = Get-Content -LiteralPath (Join-Path $data 'Updates/gsc-self-update-last.json') -Raw | ConvertFrom-Json
+    if ($report.install_dir -ne $install) { throw ('Helper resolved unexpected fixture directory: ' + $report.install_dir) }
     if ($report.status -ne 'success') {
         throw ('Manual service update failed: ' + $report.status + ' ' + $report.error)
     }
@@ -190,6 +199,10 @@ try {
     }
     Write-Host 'GSC_MANUAL_RUNNING_SELFUPDATE_SCM_ACL_CONFIG_BACKUP_PASS'
 } finally {
+    if ($createdUninstallKey) {
+        # This key was absent on entry and created exclusively by this fixture.
+        Remove-Item -LiteralPath $uninstallKey -ErrorAction Stop
+    }
     if ($registered) {
         try { & $sc stop $service 2>&1 | Out-Null } catch {}
         $deadline = (Get-Date).AddSeconds(25)

@@ -574,16 +574,6 @@ jobs:
             throw ('Disposable Windows stage readiness failed: ' + $report.status + ' ' + ($report.constraints -join ','))
           }
           Write-Host 'GSC5_DISPOSABLE_STAGE_READ_ONLY_PASS'
-      - name: Real Windows Host service and authenticated API E2E (disposable runner only)
-        shell: powershell
-        env:
-          GSC5_DISPOSABLE_HOST_SCM_E2E: EXPLICIT_CI_ONLY
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $script = Join-Path $env:GITHUB_WORKSPACE 'tools/gsc5/Test-GSC5DisposableHostSCME2E.ps1'
-          $hostExe = Join-Path $env:GITHUB_WORKSPACE 'GSC/ServerCenter/cmd/setup/payload/GeumyiServerHost.exe'
-          & $script -HostExe $hostExe
-          if ($LASTEXITCODE -ne 0) { throw 'Disposable Host SCM E2E process exit failed' }
       - name: Check actual compiled Windows PE payload and disposable rollback
         shell: pwsh
         working-directory: GSC/ServerCenter
@@ -642,6 +632,22 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  manual-host-selfupdate:
+    name: Manual Host SCM, authenticated API and self-update
+    needs: gsc-package
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: gsc-5.2.1-ci
+          path: candidate-package
+      - shell: powershell
+        env:
+          GSC5_DISPOSABLE_HOST_SCM_E2E: EXPLICIT_CI_ONLY
+        run: ./tools/gsc5/Test-GSC5DisposableHostSCME2E.ps1 -HostExe (Resolve-Path candidate-package/GeumyiServerHost.exe).Path
+
   existing-manual-upgrade:
     name: Upgrade 5.2.0 with a manual Host and no Client login registration
     needs: gsc-package
@@ -653,8 +659,6 @@ jobs:
         with:
           name: gsc-5.2.1-ci
           path: candidate-package
-      - shell: pwsh
-        run: ./tools/gsc5/Test-ExistingManualGscUpgrade.ps1 -PackageDir candidate-package
       - name: Open the packaged manager, verify window rendering, scan and close
         shell: pwsh
         run: ./GSC/OperatingMode/qa-ui.ps1 -HostedDesktop -Executable candidate-package/GMS_OperatingMode_v3.0.2.exe -EvidenceFolder desktop-qa
@@ -663,6 +667,8 @@ jobs:
           name: gsc-5.2.1-desktop-qa
           path: desktop-qa/ui-smoke.json
           if-no-files-found: error
+      - shell: pwsh
+        run: ./tools/gsc5/Test-ExistingManualGscUpgrade.ps1 -PackageDir candidate-package
 
   bedrock-foundation:
     name: Day 10 / Bedrock dependency staging
