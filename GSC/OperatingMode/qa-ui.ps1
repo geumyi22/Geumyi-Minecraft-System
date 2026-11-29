@@ -1,10 +1,14 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$Executable,
-    [string]$EvidenceFolder = (Join-Path $PSScriptRoot 'qa')
+    [string]$EvidenceFolder = (Join-Path $PSScriptRoot 'qa'),
+    [switch]$HostedDesktop
 )
 
 $ErrorActionPreference = 'Stop'
+if ($HostedDesktop -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows')) {
+    throw 'Hosted desktop checks require a disposable GitHub Windows runner.'
+}
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $exe = (Get-Item -LiteralPath $Executable).FullName
 $evidence = [IO.Directory]::CreateDirectory($EvidenceFolder).FullName
@@ -136,7 +140,7 @@ try {
     $w = Find-QaWindow $main
     $result.initialVisible = $true
     $result.elevated = [GmsWindowQa]::IsElevated($main.Handle)
-    if ($result.elevated) { throw 'Use a standard non-elevated desktop for this test.' }
+    if ($result.elevated -and !$HostedDesktop) { throw 'Use a standard non-elevated desktop for this test.' }
     $w = Find-QaWindow $main '검사 완료'
     $result.inventoryCompleted = $true
     $result.windowRender = Assert-Painted $w
@@ -150,7 +154,9 @@ try {
     $bw = Find-QaWindow $bad '시작 실패'
     $result.visibleStartupError = $true
     $result.errorExit = Close-QaWindow $bad $bw 1
-    $logFolder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GMS Operating Mode/Logs'
+    $logFolder = if ($result.elevated) {
+        Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GMS Operating Mode Recovery v3'
+    } else { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GMS Operating Mode/Logs' }
     $logs = @(Get-ChildItem -LiteralPath $logFolder -Filter '*.log' | Where-Object { $_.LastWriteTime -ge $bad.StartTime.AddSeconds(-1) } |
             Where-Object { [IO.File]::ReadAllText($_.FullName).Contains('시작 실패') })
     $result.startupErrorLogged = $logs.Count -gt 0

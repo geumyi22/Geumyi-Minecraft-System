@@ -61,9 +61,15 @@ func TestOperatingModeUpgradePreflight(t *testing.T) {
 	if checkOperatingModeJournal(path, true, true) == nil {
 		t.Fatal("invalid journal accepted")
 	}
-	if err := os.Remove(path); err != nil { t.Fatal(err) }
-	if err := os.WriteFile(filepath.Join(filepath.Dir(path),"before-fixture.json"),[]byte("{}"),0600); err != nil { t.Fatal(err) }
-	if checkOperatingModeJournal(path, false, false) == nil { t.Fatal("orphaned backup permitted update") }
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "before-fixture.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if checkOperatingModeJournal(path, false, false) == nil {
+		t.Fatal("orphaned backup permitted update")
+	}
 }
 
 func TestOperatingModeInstallerRetainsExistingSibling(t *testing.T) {

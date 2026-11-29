@@ -215,6 +215,9 @@ func apiDiscover(w http.ResponseWriter, r *http.Request) {
 	if registered, err := installedClientRun(filepath.Join(installDir, "GeumyiServerCenter.exe")); err == nil {
 		d["client_run_registered"] = registered
 	}
+	if profile, err := dedicatedProfileState(dataDir); err == nil {
+		d["dedicated_profile_active"] = profile.Applied
+	}
 	writeHTTPJSON(w, d)
 }
 func apiInstall(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +281,7 @@ func apiFinish(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&q)
 	if q.Launch {
 		if current.Role == 1 {
-			_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "http://127.0.0.1:8787").Start()
+			_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", setupHostURL(selfUpdateDataDir())).Start()
 		} else {
 			launchInstalled(current.InstallDir)
 		}
@@ -441,6 +444,11 @@ func doInstall(o InstallOptions) {
 		return
 	}
 	defer releaseMode()
+	profile, err := dedicatedProfileState(dataDir)
+	if err != nil || (profile.Pending && o.Role == 1 && o.DedicatedOptimize) {
+		finishInstall(fmt.Errorf("전용 서버 프로필 복원 기록을 확인하세요. 기존 설정을 보존했습니다"))
+		return
+	}
 	if hostInstalled && serviceState() != "RUNNING" {
 		finishInstall(fmt.Errorf("실행 중인 기존 Host 서비스를 확인할 수 없어 업데이트를 중단했습니다."))
 		return
@@ -498,7 +506,12 @@ func doInstall(o InstallOptions) {
 	// A dedicated Windows profile belongs only to the dedicated Server PC role.
 	// Switching to Client-only or Both restores the user's previous Windows settings.
 	if o.Role != 1 || !o.DedicatedOptimize {
-		if restoreDedicatedServerProfile(dataDir) {
+		restored, err := restoreDedicatedServerProfile(dataDir)
+		if err != nil {
+			finishInstall(err)
+			return
+		}
+		if restored {
 			setupLog("role transition restored dedicated Windows profile")
 		}
 	}
@@ -584,7 +597,7 @@ func doInstall(o InstallOptions) {
 			}
 		}
 		if cfg.MobileEnabled {
-			addFirewallRule()
+			addFirewallRule(cfg.Port)
 		} else {
 			removeFirewallRule()
 		}
@@ -814,9 +827,9 @@ func findJavaExecutable() string {
 	return r.Executable
 }
 
-func addFirewallRule() {
+func addFirewallRule(port int) {
 	removeFirewallRule()
-	c := exec.Command("netsh.exe", "advfirewall", "firewall", "add", "rule", "name=Geumyi Server Center Mobile API", "dir=in", "action=allow", "protocol=TCP", "localport=8787", "remoteip=LocalSubnet,100.64.0.0/10", "profile=any")
+	c := exec.Command("netsh.exe", "advfirewall", "firewall", "add", "rule", "name=Geumyi Server Center Mobile API", "dir=in", "action=allow", "protocol=TCP", "localport="+strconv.Itoa(port), "remoteip=LocalSubnet,100.64.0.0/10", "profile=any")
 	hideCmd(c)
 	_ = c.Run()
 }
@@ -900,7 +913,7 @@ func writeReadme(dir, dataDir string) {
 		"- Host: Windows 부팅 시 SYSTEM 백그라운드 실행, 15초 지연 후 시작, Windows Service 장애 자동복구\r\n" +
 		"- 서버 폴더의 기존 start.bat 사용 (SYSTEM 백그라운드 실행)\r\n" +
 		"- Agent: %ProgramData%\\GeumyiServerCenter\\Runtime\\Agent 자동 설치/복구\r\n" +
-		"- 관리 API/WebRCON: 8787/TCP. RCON 자체는 외부 방화벽에 열지 않습니다.\r\n" +
+		"- 관리 API/WebRCON: server.json의 port 값 사용. RCON 자체는 외부 방화벽에 열지 않습니다.\r\n" +
 		"- 서버 PC 전환 해제 시 Windows 전원/레지스트리 변경을 설치 전 상태로 자동 원복합니다.\r\n" +
 		"- Microsoft Defender와 Windows Update 자체는 끄지 않습니다.\r\n" +
 		"- 실제 서버/월드/plugins는 삭제하지 않습니다.\r\n"
@@ -946,7 +959,10 @@ func runUninstall() {
 		setupLog("uninstall stopped: " + err.Error())
 		return
 	}
-	restoreDedicatedServerProfile(dataDir)
+	if _, err := restoreDedicatedServerProfile(dataDir); err != nil {
+		setupLog("uninstall stopped: " + err.Error())
+		return
+	}
 	if hostInstalled {
 		removeServerComponent(dir, dataDir)
 	}

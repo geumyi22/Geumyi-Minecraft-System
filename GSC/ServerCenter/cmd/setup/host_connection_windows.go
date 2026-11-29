@@ -24,6 +24,10 @@ func setupHostURL(dataDir string) string {
 }
 
 func setupHostStatus() (state, pid uint32, err error) {
+	return windowsServiceStatus(hostServiceName)
+}
+
+func windowsServiceStatus(serviceName string) (state, pid uint32, err error) {
 	a := syscall.NewLazyDLL("advapi32.dll")
 	closeService := a.NewProc("CloseServiceHandle")
 	scm, _, err := a.NewProc("OpenSCManagerW").Call(0, 0, 1)
@@ -31,7 +35,10 @@ func setupHostStatus() (state, pid uint32, err error) {
 		return 0, 0, err
 	}
 	defer closeService.Call(scm)
-	name, _ := syscall.UTF16PtrFromString(hostServiceName)
+	name, err := syscall.UTF16PtrFromString(serviceName)
+	if err != nil {
+		return 0, 0, err
+	}
 	service, _, err := a.NewProc("OpenServiceW").Call(scm, uintptr(unsafe.Pointer(name)), 4)
 	if service == 0 {
 		return 0, 0, err

@@ -72,13 +72,12 @@ $token = 'ci-disposable-' + [guid]::NewGuid().ToString('N')
 $registered = $false
 try {
     $bin = '"' + $exe + '" --service --config "' + $config + '"'
-    $output = & $sc create $service 'binPath=' $bin 'start=' 'demand' 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw ('Disposable SCM create failed: ' + ($output -join ' '))
-    }
+    # Pass the complete quoted image path through the ServiceController
+    # cmdlet. Windows PowerShell 5.1 may strip its nested quotes through sc.exe.
+    New-Service -Name $service -BinaryPathName $bin -StartupType Manual -ErrorAction Stop | Out-Null
     $registered = $true
     $serviceInfo = Get-CimInstance Win32_Service -Filter "Name='Geumyi Server Center Host'"
-    if ($null -eq $serviceInfo -or $serviceInfo.PathName -notlike '*gsc5-disposable-host-*') {
+    if ($null -eq $serviceInfo -or $serviceInfo.PathName -cne $bin -or $serviceInfo.StartMode -ne 'Manual') {
         throw 'SCM binary path does not point to disposable Host'
     }
     $output = & $sc start $service 2>&1
@@ -99,7 +98,7 @@ try {
         } catch {}
         Start-Sleep -Milliseconds 500
     }
-    if ($null -eq $health -or $health.version -ne '5.2.1' -or
+    if ($null -eq $health -or $health.ok -ne $true -or $health.version -ne '5.2.1' -or
         $health.service -ne $true -or $health.generation -ne 4) {
         throw 'Real SCM Host health version/service contract did not become healthy'
     }
@@ -176,8 +175,11 @@ try {
     $proc = [Diagnostics.Process]::Start($info)
     if (-not $proc.WaitForExit(120000) -or $proc.ExitCode -ne 0) { throw 'Setup helper did not finish' }
     $report = Get-Content -LiteralPath (Join-Path $data 'Updates/gsc-self-update-last.json') -Raw | ConvertFrom-Json
-    if ($report.status -ne 'success' -or $report.host_health -ne $true -or $report.metadata_updated -ne $true) {
+    if ($report.status -ne 'success') {
         throw ('Manual service update failed: ' + $report.status + ' ' + $report.error)
+    }
+    if ($report.host_health -ne $true -or $report.metadata_updated -ne $true) {
+        throw 'Manual service update did not verify Host health and metadata'
     }
     $after = Get-CimInstance Win32_Service -Filter "Name='Geumyi Server Center Host'"
     if ($after.State -ne 'Running' -or $after.StartMode -ne 'Manual' -or $after.PathName -ne $bin -or

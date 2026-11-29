@@ -20,11 +20,11 @@ func TestGSC5HostMigrationDecisionTable(t *testing.T) {
 	beta := gsc5ExistingHostHealth{OK: true, Service: true, Version: version, Generation: 4}
 	canary := gsc5ExistingHostHealth{OK: true, Service: true, Version: "4.5.2", Generation: 4}
 	cases := []struct {
-		name string
-		role int
-		stored string
-		health gsc5ExistingHostHealth
-		known bool
+		name    string
+		role    int
+		stored  string
+		health  gsc5ExistingHostHealth
+		known   bool
 		allowed bool
 	}{
 		{"fresh-install", 0, "", gsc5ExistingHostHealth{}, false, true},
@@ -35,7 +35,7 @@ func TestGSC5HostMigrationDecisionTable(t *testing.T) {
 		{"existing-five-stable-server", 1, "5.0.0", stableFive, true, true},
 		{"existing-five-one-stable-combined", 3, "5.1.0", stableFiveOne, true, true},
 		{"previous-stable-server", 1, "5.1.1", previousStable, true, true},
-		{"5.2.0-existing-personal-stable", 3, "5.2.0", gsc5ExistingHostHealth{OK:true, Service:true, Version:"5.2.0", Generation:4}, true, true},
+		{"5.2.0-existing-personal-stable", 3, "5.2.0", gsc5ExistingHostHealth{OK: true, Service: true, Version: "5.2.0", Generation: 4}, true, true},
 		{"previous-stable-combined", 3, "5.1.1", previousStable, true, true},
 		{"previous-stable-stale-role", 3, "5.1.0", previousStable, true, false},
 		{"previous-stable-stopped", 1, "5.1.1", gsc5ExistingHostHealth{}, false, false},
@@ -68,9 +68,9 @@ func TestGSC5HostMigrationDecisionTable(t *testing.T) {
 
 func TestGSC5ExistingHostHealthParsing(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		code int
-		body string
+		name  string
+		code  int
+		body  string
 		known bool
 	}{
 		{"real-shape", 200, `{"ok":true,"version":"4.5.1","service":true,"generation":4}`, true},

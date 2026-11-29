@@ -3,19 +3,19 @@
 package main
 
 import (
-	"geumyi/servercenter/internal/fileutil"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"geumyi/servercenter/internal/fileutil"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
-"syscall"
 )
 
 type selfUpdateReport struct {
@@ -113,8 +113,10 @@ func serviceState() string {
 		return "UNKNOWN"
 	}
 	switch state {
-	case 1: return "STOPPED"
-	case 4: return "RUNNING"
+	case 1:
+		return "STOPPED"
+	case 4:
+		return "RUNNING"
 	}
 	return "UNKNOWN"
 }
@@ -171,7 +173,7 @@ func gscHealthIsTarget(r io.Reader, expectedVersion string) bool {
 func waitGSCHealth(timeout time.Duration, expectedVersion string) bool {
 	client := setupHostHTTPClient(1500 * time.Millisecond)
 	defer client.CloseIdleConnections()
-	url := setupHostURL(selfUpdateDataDir())+"/api/health"
+	url := setupHostURL(selfUpdateDataDir()) + "/api/health"
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(url)
@@ -363,7 +365,9 @@ func runSelfUpdateModeScoped(clientOnly bool) {
 	// GeumyiServerCenter-Setup.exe during replacement; a failed update must
 	// remove that newly introduced binary, not leave an untracked RC behind.
 	targets := selfUpdateTargetPaths(hostExists, clientExists, hostTarget, clientTarget, setupTarget)
-	if replaceMode { targets = append(targets, modeTarget) }
+	if replaceMode {
+		targets = append(targets, modeTarget)
+	}
 	files := make([]selfUpdateFile, 0, len(targets))
 	for _, p := range targets {
 		f, err := backupSelfUpdateFile(p, backupDir)

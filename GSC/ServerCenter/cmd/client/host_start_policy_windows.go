@@ -149,10 +149,10 @@ func usableHostTask(raw []byte, host, config string, automatic bool) bool {
 		Triggers struct {
 			Items []struct {
 				XMLName xml.Name
-				Enabled *bool `xml:"Enabled"`
-				Start string `xml:"StartBoundary"`
-				End string `xml:"EndBoundary"`
-				User string `xml:"UserId"`
+				Enabled *bool  `xml:"Enabled"`
+				Start   string `xml:"StartBoundary"`
+				End     string `xml:"EndBoundary"`
+				User    string `xml:"UserId"`
 			} `xml:",any"`
 		} `xml:"Triggers"`
 	}

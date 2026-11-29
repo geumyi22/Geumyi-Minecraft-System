@@ -655,6 +655,14 @@ jobs:
           path: candidate-package
       - shell: pwsh
         run: ./tools/gsc5/Test-ExistingManualGscUpgrade.ps1 -PackageDir candidate-package
+      - name: Open the packaged manager, verify window rendering, scan and close
+        shell: pwsh
+        run: ./GSC/OperatingMode/qa-ui.ps1 -HostedDesktop -Executable candidate-package/GMS_OperatingMode_v3.0.2.exe -EvidenceFolder desktop-qa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gsc-5.2.1-desktop-qa
+          path: desktop-qa/ui-smoke.json
+          if-no-files-found: error
 
   bedrock-foundation:
     name: Day 10 / Bedrock dependency staging

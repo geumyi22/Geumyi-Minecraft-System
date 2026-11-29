@@ -3,14 +3,18 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -30,6 +34,7 @@ type RegSnapshot struct {
 type ServerPCProfileState struct {
 	Version             string        `json:"version"`
 	Applied             bool          `json:"applied"`
+	Pending             bool          `json:"pending,omitempty"`
 	AppliedAt           string        `json:"applied_at,omitempty"`
 	RestoredAt          string        `json:"restored_at,omitempty"`
 	PreviousPowerScheme string        `json:"previous_power_scheme,omitempty"`
@@ -76,25 +81,22 @@ func firstPowerGUID(s string) string {
 	return strings.ToLower(m[1])
 }
 
-func queryRegValue(key, name string) RegSnapshot {
+func queryRegValue(key, name string) (RegSnapshot, error) {
 	snap := RegSnapshot{Key: key, Name: name}
-	b, err := runHiddenOutput("reg.exe", "QUERY", key, "/v", name)
-	if err != nil {
-		return snap
+	hive, path, _ := strings.Cut(key, `\`)
+	root := syscall.Handle(syscall.HKEY_LOCAL_MACHINE)
+	if hive == "HKCU" {
+		root = syscall.HKEY_CURRENT_USER
 	}
-	for _, ln := range strings.Split(string(b), "\n") {
-		if !strings.Contains(strings.ToLower(ln), strings.ToLower(name)) {
-			continue
-		}
-		f := strings.Fields(strings.TrimSpace(ln))
-		if len(f) >= 3 && strings.EqualFold(f[0], name) {
-			snap.Exists = true
-			snap.Type = f[1]
-			snap.Data = strings.Join(f[2:], " ")
-			return snap
-		}
+	v, err := readSetupRegistryValue(root, path, name)
+	if err != nil || !v.Exists {
+		return snap, err
 	}
-	return snap
+	if v.Type != syscall.REG_DWORD || len(v.Data) != 4 {
+		return snap, fmt.Errorf("%s의 기존 값 유형을 안전하게 보존할 수 없습니다", name)
+	}
+	snap.Exists, snap.Type, snap.Data = true, "REG_DWORD", fmt.Sprint(binary.LittleEndian.Uint32(v.Data))
+	return snap, nil
 }
 
 func setRegDWORD(key, name, data string) error {
@@ -105,16 +107,62 @@ func setRegDWORD(key, name, data string) error {
 	return nil
 }
 
-func restoreRegValue(s RegSnapshot) {
+func restoreRegValue(s RegSnapshot) error {
+	current, err := queryRegValue(s.Key, s.Name)
+	if err != nil {
+		return err
+	}
+	base, _ := strconv.ParseUint(s.Data, 0, 32)
+	if current.Exists == s.Exists && (!current.Exists || current.Data == fmt.Sprint(base)) {
+		return nil
+	}
+	if !current.Exists || current.Data != s.NewData {
+		return fmt.Errorf("%s의 현재 값이 적용 이후 변경되었습니다. 복구 기록을 보존합니다", s.Name)
+	}
 	if !s.Exists {
-		_, _ = runHiddenOutput("reg.exe", "DELETE", s.Key, "/v", s.Name, "/f")
-		return
+		_, err = runHiddenOutput("reg.exe", "DELETE", s.Key, "/v", s.Name, "/f")
+		return err
 	}
-	typ := s.Type
-	if typ == "" {
-		typ = "REG_DWORD"
+	return setRegDWORD(s.Key, s.Name, s.Data)
+}
+
+func dedicatedProfileState(dataDir string) (ServerPCProfileState, error) {
+	var st ServerPCProfileState
+	b, err := os.ReadFile(filepath.Join(dataDir, "SystemProfile", serverProfileStateFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
 	}
-	_, _ = runHiddenOutput("reg.exe", "ADD", s.Key, "/v", s.Name, "/t", typ, "/d", s.Data, "/f")
+	if err != nil {
+		return st, err
+	}
+	if json.Unmarshal(b, &st) != nil || st.Version == "" {
+		return st, errors.New("전용 서버 설정 복원 기록을 읽을 수 없습니다")
+	}
+	for _, guid := range []string{st.PreviousPowerScheme, st.DedicatedPowerGUID} {
+		if guid != "" && !strings.EqualFold(firstPowerGUID(guid), guid) {
+			return st, errors.New("복원 기록의 전원 계획 ID가 올바르지 않습니다")
+		}
+	}
+	if len(st.Registry) != len(dedicatedRegSettings) {
+		return st, errors.New("전용 서버 레지스트리 복원 기록 개수가 다릅니다")
+	}
+	for i, s := range st.Registry {
+		// Both 5.2.0 and this version write these exact rows in fixed order.
+		w := dedicatedRegSettings[i]
+		_, numberErr := strconv.ParseUint(s.Data, 0, 32)
+		if s.Key != w.Key || s.Name != w.Name || s.NewData != w.Data || (s.Exists && (s.Type != "REG_DWORD" || numberErr != nil)) {
+			return st, errors.New("전용 서버 복원 기록에 확인할 수 없는 설정이 있습니다")
+		}
+	}
+	return st, nil
+}
+
+func saveDedicatedState(path string, state ServerPCProfileState, existing bool) error {
+	b, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeSetupMetadata(path, b, existing)
 }
 
 func applyDedicatedServerProfile(dataDir string) (ServerPCProfileState, error) {
@@ -122,30 +170,33 @@ func applyDedicatedServerProfile(dataDir string) (ServerPCProfileState, error) {
 	_ = os.MkdirAll(profileDir, 0755)
 	statePath := filepath.Join(profileDir, serverProfileStateFile)
 
-	var old ServerPCProfileState
-	if b, err := os.ReadFile(statePath); err == nil && json.Unmarshal(b, &old) == nil && old.Applied {
-		// Re-apply desired values without overwriting the original baseline.
-		for _, s := range dedicatedRegSettings {
-			if err := setRegDWORD(s.Key, s.Name, s.Data); err != nil {
-				setupLog("server profile reapply warning: " + err.Error())
-			}
-		}
-		if old.DedicatedPowerGUID != "" {
-			_, _ = runHiddenOutput("powercfg.exe", "/setactive", old.DedicatedPowerGUID)
-		}
-		old.Version = version
-		old.AppliedAt = time.Now().Format(time.RFC3339)
-		writeJSON(statePath, old)
-		writeServerPCStatus(dataDir, old)
+	old, err := dedicatedProfileState(dataDir)
+	if err != nil {
+		return old, err
+	}
+	if old.Pending {
+		return old, errors.New("중단된 전용 프로필 설정이 있습니다. 전용 설정을 해제해 기존 값을 복원하세요")
+	}
+	if old.Applied {
+		// An upgrade must preserve operator changes after the first setup.
 		return old, nil
 	}
 
-	st := ServerPCProfileState{Version: version, Applied: true, AppliedAt: time.Now().Format(time.RFC3339)}
+	st := ServerPCProfileState{Version: version, Applied: true, Pending: true, AppliedAt: time.Now().Format(time.RFC3339)}
 	st.PreviousPowerScheme = activePowerScheme()
+	if st.PreviousPowerScheme == "" {
+		return st, errors.New("기존 활성 전원 계획을 확인하지 못했습니다")
+	}
 	for _, s := range dedicatedRegSettings {
-		snap := queryRegValue(s.Key, s.Name)
+		snap, err := queryRegValue(s.Key, s.Name)
+		if err != nil {
+			return st, err
+		}
 		snap.NewData = s.Data
 		st.Registry = append(st.Registry, snap)
+	}
+	if err = saveDedicatedState(statePath, st, old.Version != ""); err != nil {
+		return st, err
 	}
 
 	b, err := runHiddenOutput("powercfg.exe", "/duplicatescheme", "SCHEME_MIN")
@@ -155,6 +206,9 @@ func applyDedicatedServerProfile(dataDir string) (ServerPCProfileState, error) {
 	if st.DedicatedPowerGUID == "" {
 		st.Notes = append(st.Notes, "전용 전원 계획 복제 실패: 기존 활성 전원 계획은 변경하지 않음")
 	} else {
+		if err = saveDedicatedState(statePath, st, true); err != nil {
+			return st, err
+		}
 		_, _ = runHiddenOutput("powercfg.exe", "/changename", st.DedicatedPowerGUID, "Geumyi Dedicated Server", "GSC가 관리하는 24/7 서버 전원 계획")
 		powerSettings := [][]string{
 			{"/setacvalueindex", st.DedicatedPowerGUID, "SUB_SLEEP", "STANDBYIDLE", "0"},
@@ -181,40 +235,61 @@ func applyDedicatedServerProfile(dataDir string) (ServerPCProfileState, error) {
 		}
 	}
 
-	// Time synchronization is useful on a long-running host. Best effort only.
-	_, _ = runHiddenOutput("sc.exe", "config", "w32time", "start=", "auto")
-	_, _ = runHiddenOutput("sc.exe", "start", "w32time")
-	_, _ = runHiddenOutput("w32tm.exe", "/resync", "/nowait")
-
-	writeJSON(statePath, st)
+	// Keep the Windows Time service's existing startup and runtime policy.
+	if state, _, err := windowsServiceStatus("w32time"); err == nil && state == 4 {
+		_, _ = runHiddenOutput("w32tm.exe", "/resync", "/nowait")
+	}
+	st.Pending = false
+	if err = saveDedicatedState(statePath, st, true); err != nil {
+		return st, err
+	}
 	writeServerPCStatus(dataDir, st)
 	setupLog("dedicated server Windows profile applied")
 	return st, nil
 }
 
-func restoreDedicatedServerProfile(dataDir string) bool {
+func restoreDedicatedServerProfile(dataDir string) (bool, error) {
 	statePath := filepath.Join(dataDir, "SystemProfile", serverProfileStateFile)
-	var st ServerPCProfileState
-	b, err := os.ReadFile(statePath)
-	if err != nil || json.Unmarshal(b, &st) != nil || !st.Applied {
-		return false
+	st, err := dedicatedProfileState(dataDir)
+	if err != nil || !st.Applied {
+		return false, err
 	}
 	for i := len(st.Registry) - 1; i >= 0; i-- {
-		restoreRegValue(st.Registry[i])
+		if err := restoreRegValue(st.Registry[i]); err != nil {
+			return false, err
+		}
 	}
-	if st.PreviousPowerScheme != "" {
-		_, _ = runHiddenOutput("powercfg.exe", "/setactive", st.PreviousPowerScheme)
+	if st.PreviousPowerScheme != "" && st.DedicatedPowerGUID != "" && strings.EqualFold(activePowerScheme(), st.DedicatedPowerGUID) {
+		if _, err := runHiddenOutput("powercfg.exe", "/setactive", st.PreviousPowerScheme); err != nil {
+			return false, err
+		}
 	}
 	if st.DedicatedPowerGUID != "" && !strings.EqualFold(st.DedicatedPowerGUID, st.PreviousPowerScheme) {
-		_, _ = runHiddenOutput("powercfg.exe", "/delete", st.DedicatedPowerGUID)
+		plans, err := runHiddenOutput("powercfg.exe", "/list")
+		if err != nil {
+			return false, err
+		}
+		for _, line := range strings.Split(string(plans), "\n") {
+			if strings.EqualFold(firstPowerGUID(line), st.DedicatedPowerGUID) {
+				if !strings.Contains(line, "(Geumyi Dedicated Server)") {
+					return false, errors.New("전용 전원 계획 이름이 달라 기존 계획을 보존했습니다")
+				}
+				if _, err := runHiddenOutput("powercfg.exe", "/delete", st.DedicatedPowerGUID); err != nil {
+					return false, err
+				}
+			}
+		}
 	}
 	st.Applied = false
+	st.Pending = false
 	st.RestoredAt = time.Now().Format(time.RFC3339)
 	st.Version = version
-	writeJSON(statePath, st)
+	if err = saveDedicatedState(statePath, st, true); err != nil {
+		return false, err
+	}
 	writeServerPCStatus(dataDir, st)
 	setupLog("dedicated server Windows profile restored")
-	return true
+	return true, nil
 }
 
 func writeServerPCStatus(dataDir string, st ServerPCProfileState) {
@@ -235,7 +310,7 @@ func writeServerPCStatus(dataDir string, st ServerPCProfileState) {
 	status += "- Game DVR / 화면 캡처 비활성화\r\n"
 	status += "- 시스템 장애 시 자동 재부팅 ON\r\n"
 	status += "- Windows Update 자동 다운로드 + 설치 알림(AUOptions=3), 로그인 중 자동 재부팅 억제\r\n"
-	status += "- Windows Time 자동 시작/재동기화 요청\r\n"
+	status += "- 실행 중인 Windows Time 서비스에 재동기화 요청\r\n"
 	status += "- 역할 변경 시 위 변경사항 자동 원복\r\n"
 	if len(st.Notes) > 0 {
 		status += "\r\n주의/부분 적용\r\n- " + strings.Join(st.Notes, "\r\n- ") + "\r\n"
