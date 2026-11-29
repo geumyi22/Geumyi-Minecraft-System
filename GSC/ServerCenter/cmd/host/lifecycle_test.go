@@ -6,11 +6,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"geumyi/servercenter/internal/loopbackpeer"
 )
 
 func TestExistingBatchInUnicodeServerDirectory(t *testing.T) {
@@ -377,7 +382,7 @@ func TestDay10TopologyBedrockStatusUsesProxyPorts(t *testing.T) {
 	}()
 
 	tests := []struct {
-		s ServerConfig
+		s    ServerConfig
 		mode string
 		port int
 	}{
@@ -445,12 +450,131 @@ func TestRequestAgentGracefulShutdown(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
-	if !requestAgentGracefulShutdown(srv.URL + "/health") {
-		t.Fatal("graceful Agent shutdown request was not accepted")
+	yes, err := requestAgentGracefulShutdown(srv.URL+"/health", func(server, client int) bool {
+		if runtime.GOOS == "windows" {
+			return loopbackpeer.Owned(server, client, uint32(os.Getpid()))
+		}
+		return true
+	})
+	if err != nil || !yes {
+		t.Fatalf("graceful Agent shutdown request was not accepted: %v", err)
 	}
 	select {
 	case <-called:
 	case <-time.After(time.Second):
 		t.Fatal("shutdown endpoint not called")
+	}
+}
+
+func TestAgentShutdownRejectsUnownedSocketAndStalePID(t *testing.T) {
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	yes, err := requestAgentGracefulShutdown(srv.URL, func(int, int) bool { return false })
+	if yes || !errors.Is(err, errAgentPeer) || posts.Load() != 0 {
+		t.Fatalf("unowned listener received shutdown: %v %v %d", yes, err, posts.Load())
+	}
+	dir := t.TempDir()
+	cfg := AgentConfig{WorkingDir: dir, HealthURL: srv.URL + "/health"}
+	// A live, unrelated process may have the same PID as a previous Agent.
+	file := filepath.Join(dir, "agent.pid")
+	receipt := strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(file, []byte(receipt), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stopConfiguredAgentLocked(cfg); !errors.Is(err, errAgentPeer) {
+		t.Fatal("stale receipt", err)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != receipt {
+		t.Fatal("receipt changed", err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := stopConfiguredAgentLocked(cfg); !errors.Is(err, errAgentPeer) || posts.Load() != 0 {
+		t.Fatal("untracked healthy listener", err, posts.Load())
+	}
+	for _, raw := range []string{"http://example.org/health", "http://127.0.0.1@example.org/health", "https://127.0.0.1/health"} {
+		if agentShutdownURL(raw) != "" {
+			t.Fatal("unsafe Agent target", raw)
+		}
+	}
+}
+
+func TestOwnedAgentStopCompletes(t *testing.T) {
+	if os.Getenv("GSC_QA_OWNED_AGENT") == "1" {
+		received := make(chan struct{}, 1)
+		service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/shutdown" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			received <- struct{}{}
+		}))
+		if err := os.WriteFile("endpoint", []byte(service.URL), 0600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-received:
+		case <-time.After(12 * time.Second):
+			t.Fatal("shutdown request not received")
+		}
+		service.Close()
+		return
+	}
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows peer/handle integration")
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOwnedAgentStopCompletes$")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GSC_QA_OWNED_AGENT=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var waitErr error
+	activeAgent = cmd.Process
+	activeAgentWatch, _ = watchPID(cmd.Process.Pid)
+	activeAgentDone = done
+	go func() { waitErr = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+		if activeAgentWatch != nil {
+			activeAgentWatch.close()
+		}
+		activeAgent, activeAgentWatch, activeAgentDone = nil, nil, nil
+	})
+	file := filepath.Join(dir, "agent.pid")
+	if err := os.WriteFile(file, []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var endpoint []byte
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
+		endpoint, _ = os.ReadFile(filepath.Join(dir, "endpoint"))
+		if len(endpoint) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(endpoint) == 0 {
+		t.Fatal("child has no endpoint")
+	}
+	if err := stopConfiguredAgentLocked(AgentConfig{WorkingDir: dir, HealthURL: string(endpoint) + "/health"}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if waitErr != nil {
+		t.Fatal("child failed to exit gracefully", waitErr)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("receipt retained after verified exit", err)
 	}
 }

@@ -1238,9 +1238,13 @@ func startAgent() (string, error) {
 	}
 	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0600)
 	activeAgent = cmd.Process
+	activeAgentWatch, _ = watchPID(cmd.Process.Pid)
+	done := make(chan struct{})
+	activeAgentDone = done
 	setAgentDiag("Agent 기동 확인 중", java)
 	go func() {
 		_ = cmd.Wait()
+		close(done)
 		_ = logf.Close()
 	}()
 

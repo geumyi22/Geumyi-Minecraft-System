@@ -31,17 +31,18 @@ func TestOperatingModeUpgradePreflight(t *testing.T) {
 	for _, tc := range []struct {
 		name, pending       string
 		owned               []entry
-		full, legacy, block bool
+		service, run, block bool
 	}{
 		{"completed restore", "", []entry{}, true, true, false},
 		{"pending recovery", "apply", []entry{}, true, true, true},
 		{"server role Host service", "", []entry{{"Service", hostServiceName}}, true, true, true},
-		{"combined role Host task", "", []entry{{"Task", `\` + hostTaskName}}, true, true, true},
-		{"client role replaces Run", "", []entry{{"Run", runID}}, true, false, true},
+		{"combined role leaves Host task", "", []entry{{"Task", `\` + hostTaskName}}, true, true, false},
+		{"client role replaces Run", "", []entry{{"Run", runID}}, false, true, true},
 		{"server helper leaves Run", "", []entry{{"Run", runID}}, false, false, false},
-		{"server helper restarts Host", "", []entry{{"Service", hostServiceName}}, false, false, true},
+		{"binary update preserves Host registration", "", []entry{{"Service", hostServiceName}}, false, false, false},
+		{"in-place update preserves manual service and absent Run", "", []entry{{"Run", runID}, {"Service", hostServiceName}}, false, false, false},
 		{"unrelated startup shortcut", "", []entry{{"Startup", "test"}}, true, true, false},
-		{"legacy task migration", "", []entry{{"Task", `\MC Web Manager`}}, true, true, true},
+		{"legacy task preserved", "", []entry{{"Task", `\MC Web Manager`}}, true, true, false},
 		{"client only leaves legacy task", "", []entry{{"Task", `\MC Web Manager`}}, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,7 +50,7 @@ func TestOperatingModeUpgradePreflight(t *testing.T) {
 			if err := os.WriteFile(path, b, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if block := checkOperatingModeJournal(path, tc.full, tc.legacy) != nil; block != tc.block {
+			if block := checkOperatingModeJournal(path, tc.service, tc.run) != nil; block != tc.block {
 				t.Fatalf("blocked=%v", block)
 			}
 		})
@@ -60,6 +61,9 @@ func TestOperatingModeUpgradePreflight(t *testing.T) {
 	if checkOperatingModeJournal(path, true, true) == nil {
 		t.Fatal("invalid journal accepted")
 	}
+	if err := os.Remove(path); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path),"before-fixture.json"),[]byte("{}"),0600); err != nil { t.Fatal(err) }
+	if checkOperatingModeJournal(path, false, false) == nil { t.Fatal("orphaned backup permitted update") }
 }
 
 func TestOperatingModeInstallerRetainsExistingSibling(t *testing.T) {

@@ -35,6 +35,7 @@ func TestGSC5HostMigrationDecisionTable(t *testing.T) {
 		{"existing-five-stable-server", 1, "5.0.0", stableFive, true, true},
 		{"existing-five-one-stable-combined", 3, "5.1.0", stableFiveOne, true, true},
 		{"previous-stable-server", 1, "5.1.1", previousStable, true, true},
+		{"5.2.0-existing-personal-stable", 3, "5.2.0", gsc5ExistingHostHealth{OK:true, Service:true, Version:"5.2.0", Generation:4}, true, true},
 		{"previous-stable-combined", 3, "5.1.1", previousStable, true, true},
 		{"previous-stable-stale-role", 3, "5.1.0", previousStable, true, false},
 		{"previous-stable-stopped", 1, "5.1.1", gsc5ExistingHostHealth{}, false, false},

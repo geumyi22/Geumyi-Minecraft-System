@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+"syscall"
 )
 
 type selfUpdateReport struct {
@@ -79,20 +80,9 @@ func writeClientSelfUpdateReport(r selfUpdateReport) {
 }
 
 func installedGSCDir() string {
-	key := `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\GeumyiServerCenter`
-	c := exec.Command("reg.exe", "QUERY", key, "/v", "InstallLocation")
-	hideCmd(c)
-	if out, err := c.Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			if !strings.Contains(line, "InstallLocation") || !strings.Contains(line, "REG_SZ") {
-				continue
-			}
-			if parts := strings.SplitN(line, "REG_SZ", 2); len(parts) == 2 {
-				if v := strings.TrimSpace(parts[1]); v != "" {
-					return filepath.Clean(v)
-				}
-			}
-		}
+	value, err := readSetupRegistryValue(syscall.HKEY_LOCAL_MACHINE, selfUpdateUninstallKey, "InstallLocation")
+	if path, ok := registryText(value); err == nil && ok && value.Type == syscall.REG_SZ && filepath.IsAbs(path) {
+		return filepath.Clean(path)
 	}
 	return filepath.Join(envOr("ProgramFiles", `C:\Program Files`), "Geumyi Server Center")
 }
@@ -117,42 +107,14 @@ func writeEmbeddedStrict(name, dst string) error {
 	return fileutil.Replace(dst, bytes.NewReader(b), 0755)
 }
 
-func processImageRunning(name string) bool {
-	c := exec.Command("tasklist.exe", "/FI", "IMAGENAME eq "+name, "/NH")
-	hideCmd(c)
-	out, err := c.Output()
-	return err == nil && strings.Contains(strings.ToLower(string(out)), strings.ToLower(name))
-}
-
-func closeGSCClientForUpdate() {
-	if !processImageRunning("GeumyiServerCenter.exe") {
-		return
-	}
-	c := exec.Command("taskkill.exe", "/IM", "GeumyiServerCenter.exe", "/T")
-	hideCmd(c)
-	_ = c.Run()
-	for i := 0; i < 8 && processImageRunning("GeumyiServerCenter.exe"); i++ {
-		time.Sleep(250 * time.Millisecond)
-	}
-	if processImageRunning("GeumyiServerCenter.exe") {
-		c = exec.Command("taskkill.exe", "/IM", "GeumyiServerCenter.exe", "/T", "/F")
-		hideCmd(c)
-		_ = c.Run()
-	}
-}
-
 func serviceState() string {
-	c := exec.Command("sc.exe", "query", hostServiceName)
-	hideCmd(c)
-	out, err := c.Output()
+	state, _, err := setupHostStatus()
 	if err != nil {
 		return "UNKNOWN"
 	}
-	s := strings.ToUpper(string(out))
-	for _, state := range []string{"STOPPED", "RUNNING", "STOP_PENDING", "START_PENDING", "PAUSED"} {
-		if strings.Contains(s, state) {
-			return state
-		}
+	switch state {
+	case 1: return "STOPPED"
+	case 4: return "RUNNING"
 	}
 	return "UNKNOWN"
 }
@@ -207,10 +169,12 @@ func gscHealthIsTarget(r io.Reader, expectedVersion string) bool {
 }
 
 func waitGSCHealth(timeout time.Duration, expectedVersion string) bool {
-	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	client := setupHostHTTPClient(1500 * time.Millisecond)
+	defer client.CloseIdleConnections()
+	url := setupHostURL(selfUpdateDataDir())+"/api/health"
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		resp, err := client.Get("http://127.0.0.1:8787/api/health")
+		resp, err := client.Get(url)
 		if err == nil {
 			verified := resp.StatusCode == http.StatusOK && gscHealthIsTarget(resp.Body, expectedVersion)
 			_ = resp.Body.Close()
@@ -361,13 +325,18 @@ func runSelfUpdateModeScoped(clientOnly bool) {
 			return
 		}
 	}
+	releaseMode, err := guardOperatingMode(false, false)
+	if err != nil {
+		report.Status, report.Error = "failed", err.Error()
+		return
+	}
+	defer releaseMode()
 	if hostExists {
-		releaseMode, err := guardOperatingMode(false, false)
-		if err != nil {
-			report.Status, report.Error = "failed", err.Error()
+		owned, err := installedHostService(installDir, dataDir)
+		if err != nil || !owned || serviceState() != "RUNNING" {
+			report.Status, report.Error = "failed", "실행 중인 기존 Host 서비스를 확인할 수 없어 업데이트를 중단했습니다."
 			return
 		}
-		defer releaseMode()
 	}
 	modeTarget := filepath.Join(installDir, operatingModeName)
 	modeCandidate, oldMode, modeErr := modePayloadFor(modeTarget)
@@ -377,11 +346,14 @@ func runSelfUpdateModeScoped(clientOnly bool) {
 	}
 	replaceMode := !bytes.Equal(modeCandidate, oldMode)
 
-	clientWasRunning := clientExists && processImageRunning("GeumyiServerCenter.exe")
-	stamp := time.Now().Format("20060102-150405")
-	backupDir := filepath.Join(dataDir, "Backups", "Day11-GSCSelfUpdate-"+stamp)
+	backupRoot := filepath.Join(dataDir, "Backups")
+	if err := os.MkdirAll(backupRoot, 0700); err != nil {
+		report.Status, report.Error = "failed", err.Error()
+		return
+	}
+	backupDir, err := os.MkdirTemp(backupRoot, "Day11-GSCSelfUpdate-"+time.Now().Format("20060102-150405")+"-")
 	report.BackupDir = backupDir
-	if err := os.MkdirAll(backupDir, 0700); err != nil {
+	if err != nil {
 		report.Status = "failed"
 		report.Error = err.Error()
 		return
@@ -420,7 +392,7 @@ func runSelfUpdateModeScoped(clientOnly bool) {
 		}
 	}
 
-	stageDir := filepath.Join(dataDir, "Staging", "GSC", "helper-"+stamp)
+	stageDir := filepath.Join(dataDir, "Staging", "GSC", "helper-"+filepath.Base(backupDir))
 	if err := os.MkdirAll(stageDir, 0700); err != nil {
 		report.Status = "failed"
 		report.Error = err.Error()
@@ -444,7 +416,14 @@ func runSelfUpdateModeScoped(clientOnly bool) {
 		}
 	}
 
-	closeGSCClientForUpdate()
+	clientWasRunning := false
+	if clientExists {
+		clientWasRunning, err = installedClientProcesses(clientTarget, true)
+		if err != nil {
+			report.Status, report.Error = "failed", "설치된 Client 종료 확인 실패: "+err.Error()
+			return
+		}
+	}
 	if hostExists {
 		if err := stopHostServiceStrict(); err != nil {
 			report.Status = "failed"

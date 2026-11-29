@@ -625,7 +625,7 @@ func apiInstanceCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isScheduledProxy(p) {
-		http.Error(w, "프록시에는 시작·종료·재시작 버튼을 사용하세요", 400)
+		http.Error(w, "Windows 예약 작업이 관리하는 Velocity는 일반 콘솔 명령을 지원하지 않습니다. 시작·정상 종료·재시작은 전용 버튼을 사용하세요.", 400)
 		return
 	}
 	command := strings.ToLower(strings.Fields(q.Command)[0])

@@ -1,16 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"geumyi/servercenter/internal/javaruntime"
+	"geumyi/servercenter/internal/loopbackpeer"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -52,6 +54,8 @@ var launches = map[string]*launchProcess{}
 var serverProcesses = map[string]*processWatch{}
 var agentDesired atomic.Bool
 var activeAgent *os.Process // guarded by agentStartMu
+var activeAgentWatch *processWatch
+var activeAgentDone <-chan struct{}
 var shuttingDown atomic.Bool
 var supervisionPaused atomic.Bool
 var hostQuit = make(chan struct{})
@@ -395,9 +399,15 @@ func startServerLocked(s ServerConfig) (string, error) {
 
 func agentShutdownURL(healthURL string) string {
 	u, err := url.Parse(strings.TrimSpace(healthURL))
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme != "http" || u.User != nil ||
+		(u.Hostname() != "127.0.0.1" && !strings.EqualFold(u.Hostname(), "localhost")) {
 		return ""
 	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	u.Host = net.JoinHostPort("127.0.0.1", port)
 	u.Path = "/shutdown"
 	u.RawPath = ""
 	u.RawQuery = ""
@@ -405,86 +415,146 @@ func agentShutdownURL(healthURL string) string {
 	return u.String()
 }
 
-// requestAgentGracefulShutdown asks Agent 0.5+ to release Discord Gateway,
-// HTTP listeners and executors itself. It is deliberately best-effort: old
-// Agents do not expose /shutdown, so verified PID termination remains fallback.
-func requestAgentGracefulShutdown(healthURL string) bool {
+var errAgentPeer = errors.New("Agent 종료 연결의 소유 프로세스를 확인하지 못했습니다. 실행 중인 Agent를 원래 관리 화면에서 확인하세요.")
+
+func requestAgentGracefulShutdown(healthURL string, owned func(serverPort, clientPort int) bool) (bool, error) {
 	u := agentShutdownURL(healthURL)
 	if u == "" {
-		return false
+		if healthURL == "" {
+			return false, nil
+		}
+		return false, errAgentPeer
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1400*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader("{}"))
 	if err != nil {
-		return false
+		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	// Connect once and verify the exact socket before sending a byte. No proxy or redirect.
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", req.URL.Host)
 	if err != nil {
-		return false
+		return false, nil
+	}
+	defer conn.Close()
+	remote, local := conn.RemoteAddr().(*net.TCPAddr), conn.LocalAddr().(*net.TCPAddr)
+	if !remote.IP.Equal(net.IPv4(127, 0, 0, 1)) || !owned(remote.Port, local.Port) {
+		return false, errAgentPeer
+	}
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return false, err
+	}
+	req.Close = true
+	if err := req.Write(conn); err != nil {
+		return false, nil
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return false, nil
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK
+	return resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK, nil
 }
 
-func waitAgentOffline(healthURL string, timeout time.Duration) bool {
-	if strings.TrimSpace(healthURL) == "" {
+func agentExited(done <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if timeout <= 0 {
 		return false
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, ok := getTextURL(healthURL); !ok {
-			return true
-		}
-		time.Sleep(120 * time.Millisecond)
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
-	_, ok := getTextURL(healthURL)
-	return !ok
 }
 
 func stopAgentLocked() error {
-	c := configSnapshot()
-	work := strings.TrimSpace(c.Agent.WorkingDir)
+	return stopConfiguredAgentLocked(configSnapshot().Agent)
+}
+
+func stopConfiguredAgentLocked(agent AgentConfig) error {
+	work := strings.TrimSpace(agent.WorkingDir)
+	if work == "" && activeAgent == nil {
+		return nil
+	}
 	if work == "" {
-		return nil
+		return errors.New("실행 중인 Agent의 작업 폴더를 확인하세요")
 	}
-
-	// Prefer a clean Agent shutdown. This prevents an abrupt JVM kill while the
-	// Discord Gateway or HTTP requests are still active. On an old/unresponsive
-	// Agent the verified PID path below remains the deterministic fallback.
-	if requestAgentGracefulShutdown(c.Agent.HealthURL) && waitAgentOffline(c.Agent.HealthURL, 5*time.Second) {
-		activeAgent = nil
-		_ = os.Remove(filepath.Join(work, "agent.pid"))
-		return nil
+	file := filepath.Join(work, "agent.pid")
+	data, err := os.ReadFile(file)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-
-	if activeAgent != nil {
-		e := activeAgent.Kill()
-		activeAgent = nil
-		if e != nil && !errors.Is(e, os.ErrProcessDone) {
-			return e
-		}
-	} else if b, e := os.ReadFile(filepath.Join(work, "agent.pid")); e == nil {
-		pid, e := strconv.Atoi(strings.TrimSpace(string(b)))
-		if e != nil || pid <= 0 {
+	saved := 0
+	if err == nil {
+		saved, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || saved <= 0 {
 			return errors.New("Agent PID 파일이 잘못되었습니다")
 		}
-		jar := c.Agent.JarName
-		if jar == "" {
-			jar = "GeumyiStatusAgent-0.5.4.jar"
-		}
-		pattern := strings.ReplaceAll(regexp.QuoteMeta(filepath.Base(jar)), "'", "''")
-		ps := fmt.Sprintf(`$ErrorActionPreference='Stop';$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%d';if($p){if(($p.Name -notin @('java.exe','javaw.exe')) -or ($p.CommandLine -notmatch '%s')){throw 'Agent PID identity mismatch'};Stop-Process -Id $p.ProcessId -Force}`, pid, pattern)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps)
-		hideProcess(cmd)
-		if out, e := cmd.CombinedOutput(); e != nil {
-			return fmt.Errorf("Agent 종료 실패: %w %s", e, strings.TrimSpace(string(out)))
-		}
 	}
-	_ = os.Remove(filepath.Join(work, "agent.pid"))
+	if activeAgent == nil {
+		// A PID persisted by an earlier Host is not proof of process identity.
+		if saved > 0 {
+			alive, _, err := instanceProcessIdentity(saved)
+			if err != nil || alive {
+				return errAgentPeer
+			}
+		}
+		if agent.HealthURL != "" {
+			if agentShutdownURL(agent.HealthURL) == "" {
+				return errAgentPeer
+			}
+			if _, online := getTextURL(agent.HealthURL); online {
+				return errAgentPeer
+			}
+		}
+	} else {
+		if saved != 0 && activeAgent.Pid != saved {
+			return errAgentPeer
+		}
+		if !agentExited(activeAgentDone, 0) {
+			accepted, err := requestAgentGracefulShutdown(agent.HealthURL, func(server, local int) bool {
+				return activeAgentWatch != nil && activeAgentWatch.alive() && loopbackpeer.Owned(server, local, uint32(activeAgent.Pid))
+			})
+			if err != nil {
+				return err
+			}
+			if !accepted || !agentExited(activeAgentDone, 5*time.Second) {
+				// Only the original os.Process handle can use the older Agent fallback.
+				if err := activeAgent.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+					return err
+				}
+				if !agentExited(activeAgentDone, 5*time.Second) {
+					return errors.New("Agent 프로세스 종료를 확인하지 못했습니다")
+				}
+			}
+		}
+		if activeAgentWatch != nil {
+			activeAgentWatch.close()
+		}
+		activeAgent, activeAgentWatch, activeAgentDone = nil, nil, nil
+	}
+	if saved != 0 {
+		// Keep any receipt replaced by another owner while the Agent was stopping.
+		now, err := os.ReadFile(file)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if string(now) != string(data) {
+			return errAgentPeer
+		}
+		return os.Remove(file)
+	}
 	return nil
 }
 

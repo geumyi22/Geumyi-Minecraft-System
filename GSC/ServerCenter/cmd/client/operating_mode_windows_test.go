@@ -114,6 +114,10 @@ func TestDashboardOpeningHonorsManualHostPolicy(t *testing.T) {
 		{`<Task><Triggers><BootTrigger><Enabled>false</Enabled></BootTrigger></Triggers></Task>`, false},
 		{`<Task><Triggers><BootTrigger/></Triggers><Settings><Enabled>false</Enabled></Settings></Task>`, false},
 		{`<Task><Triggers/></Task>`, false},
+		{`<Task><Triggers><CalendarTrigger/></Triggers></Task>`, false},
+		{`<Task><Triggers><EventTrigger/></Triggers></Task>`, false},
+		{`<Task><Triggers><BootTrigger><StartBoundary>2090-01-01T00:00:00</StartBoundary></BootTrigger></Triggers></Task>`, false},
+		{`<Task><Triggers><LogonTrigger><UserId>S-1-5-18</UserId></LogonTrigger></Triggers></Task>`, false},
 		{`<Task>`, false},
 	} {
 		const action = `<Actions><Exec><Command>fixture.exe</Command><Arguments>--config "fixture.json"</Arguments></Exec></Actions>`

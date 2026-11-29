@@ -3,13 +3,14 @@
 package main
 
 import (
-	"geumyi/servercenter/internal/fileutil"
 	"bytes"
 	"crypto/rand"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"geumyi/servercenter/internal/appwindow"
+	"geumyi/servercenter/internal/fileutil"
 	"geumyi/servercenter/internal/javaruntime"
 	"geumyi/servercenter/internal/securestore"
 	"io"
@@ -27,7 +28,7 @@ import (
 	"unsafe"
 )
 
-const version = "5.2.0"
+const version = "5.2.1"
 const hostTaskName = "Geumyi Server Center Host"
 const hostServiceName = "Geumyi Server Center Host"
 
@@ -53,12 +54,12 @@ type UpdateConfig struct {
 	TimeoutSeconds int    `json:"timeout_seconds"`
 }
 type ServerConfig struct {
-	Bind                string      `json:"bind"`
-	Port                int         `json:"port"`
-	APIToken            string      `json:"api_token"`
-	AllowLoopbackNoAuth bool        `json:"allow_loopback_no_auth"`
-	MobileEnabled       bool        `json:"mobile_enabled"`
-	PairingTTLSeconds   int         `json:"pairing_ttl_seconds"`
+	Bind                string       `json:"bind"`
+	Port                int          `json:"port"`
+	APIToken            string       `json:"api_token"`
+	AllowLoopbackNoAuth bool         `json:"allow_loopback_no_auth"`
+	MobileEnabled       bool         `json:"mobile_enabled"`
+	PairingTTLSeconds   int          `json:"pairing_ttl_seconds"`
 	AutoStartAgent      bool         `json:"auto_start_agent"`
 	Agent               AgentConfig  `json:"agent"`
 	Update              UpdateConfig `json:"update"`
@@ -82,15 +83,16 @@ type ClientConfig struct {
 	Token   string `json:"token"`
 }
 type InstallOptions struct {
-	Role              int    `json:"role"`
-	InstallDir        string `json:"install_dir"`
-	AutoStartClient   bool   `json:"autostart_client"`
-	Remote            bool   `json:"remote"`
-	DedicatedOptimize bool   `json:"dedicated_optimize"`
-	WildPath          string `json:"wild_path"`
-	PlayPath          string `json:"play_path"`
-	HostURL           string `json:"host_url"`
-	Token             string `json:"token"`
+	Role                  int    `json:"role"`
+	InstallDir            string `json:"install_dir"`
+	AutoStartClient       bool   `json:"autostart_client"`
+	PreserveClientStartup bool   `json:"preserve_client_startup"`
+	Remote                bool   `json:"remote"`
+	DedicatedOptimize     bool   `json:"dedicated_optimize"`
+	WildPath              string `json:"wild_path"`
+	PlayPath              string `json:"play_path"`
+	HostURL               string `json:"host_url"`
+	Token                 string `json:"token"`
 }
 type ProgressState struct {
 	Percent int    `json:"percent"`
@@ -108,7 +110,7 @@ var (
 	prog                = ProgressState{Status: "대기 중"}
 	current             InstallOptions
 	installing          bool
-	installerProc       *os.Process
+	installerBrowserURL string
 	installerProfileDir string
 )
 
@@ -205,11 +207,14 @@ func serveIcon(w http.ResponseWriter, r *http.Request) {
 }
 func apiDiscover(w http.ResponseWriter, r *http.Request) {
 	pd := envOr("PROGRAMDATA", `C:\ProgramData`)
-	installDir := filepath.Join(envOr("ProgramFiles", `C:\Program Files`), "Geumyi Server Center")
+	installDir := installedGSCDir()
 	dataDir := filepath.Join(pd, "GeumyiServerCenter")
 	cdir := filepath.Join(envOr("APPDATA", envOr("LOCALAPPDATA", ".")), "GeumyiServerCenter")
 	existingClient := readExistingClientConfig(filepath.Join(cdir, "client.json"))
 	d := map[string]any{"install_dir": installDir, "wild_path": discoverServerPath(25565, `C:\ProgramData\MinecraftServer\server_path.txt`), "play_path": discoverServerPath(25566, `C:\ProgramData\MinecraftPlaygroundServer\server_path.txt`), "data_dir": dataDir, "existing_role": detectInstalledRole(dataDir, installDir), "existing_client_host_url": existingClient.HostURL, "existing_client_token": existingClient.Token != ""}
+	if registered, err := installedClientRun(filepath.Join(installDir, "GeumyiServerCenter.exe")); err == nil {
+		d["client_run_registered"] = registered
+	}
 	writeHTTPJSON(w, d)
 }
 func apiInstall(w http.ResponseWriter, r *http.Request) {
@@ -292,21 +297,8 @@ func apiFinish(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-// closeInstallerBrowser closes only the dedicated Edge app instance used by
-// Setup. Edge can detach the visible app window from the launcher PID, so we
-// terminate both the original process tree and any msedge.exe process that is
-// using Setup's unique --user-data-dir. The user's normal Edge profile is not touched.
 func closeInstallerBrowser() {
-	if installerProc != nil {
-		c := exec.Command("taskkill.exe", "/PID", strconv.Itoa(installerProc.Pid), "/T", "/F")
-		hideCmd(c)
-		_ = c.Run()
-	}
-	if installerProfileDir != "" {
-		ps := `$ErrorActionPreference='SilentlyContinue'; $needle='` + psQuote(installerProfileDir) + `'; Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'msedge.exe' -and $_.CommandLine -and $_.CommandLine.Contains($needle) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
-		c := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
-		hideCmd(c)
-		_ = c.Run()
+	if installerProfileDir != "" && appwindow.Close(installerProfileDir, strings.TrimRight(installerBrowserURL, "/")) == nil {
 		_ = os.RemoveAll(installerProfileDir)
 	}
 }
@@ -342,8 +334,12 @@ func openInstallerWindow(u string) {
 	// Use a dedicated browser profile so the installer window owns its own
 	// browser process. This lets the Finish button close only the installer
 	// window instead of touching the user's normal Edge session.
-	installerProfileDir = filepath.Join(os.TempDir(), fmt.Sprintf("GeumyiServerCenter-Installer-%d", os.Getpid()))
-	_ = os.MkdirAll(installerProfileDir, 0700)
+	var err error
+	installerProfileDir, err = os.MkdirTemp("", "GeumyiServerCenter-Installer-")
+	if err != nil {
+		return
+	}
+	installerBrowserURL = u
 	candidates := []string{
 		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
 		filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -361,7 +357,7 @@ func openInstallerWindow(u string) {
 			"--no-first-run", "--no-default-browser-check", "--disable-background-mode",
 			"--app="+u, "--window-size=1180,800", "--disable-features=msEdgeSidebarV2")
 		if c.Start() == nil {
-			installerProc = c.Process
+			go func() { _ = c.Wait() }()
 		}
 		return
 	}
@@ -380,20 +376,75 @@ func doInstall(o InstallOptions) {
 	pd := envOr("PROGRAMDATA", `C:\ProgramData`)
 	dataDir := filepath.Join(pd, "GeumyiServerCenter")
 	oldRole := detectInstalledRole(dataDir, o.InstallDir)
-
-	// Reject mismatched/malformed/canary existing Host state BEFORE creating
-	// directories, writing setup logs, or stopping any GSC processes. The
-	// UI receives a short non-secret reason and the old installation remains.
 	if err := gsc5GuardExistingHostBeforeInstall(oldRole, dataDir, o.InstallDir); err != nil {
 		finishInstall(err)
 		return
 	}
-	releaseMode, modeErr := guardOperatingMode(true, hasServerRole(o.Role))
+	cfgPath := filepath.Join(dataDir, "server.json")
+	var serverRaw, clientRaw []byte
+	var existing ServerConfig
+	var oldClient ClientConfig
+	cdir := filepath.Join(envOr("APPDATA", envOr("LOCALAPPDATA", ".")), "GeumyiServerCenter")
+	clientPath := filepath.Join(cdir, "client.json")
+	var role RoleState
+	roleRaw, err := readSetupProfile(filepath.Join(dataDir, roleStateFile), &role)
+	if err == nil && (hasServerRole(o.Role) || hasServerRole(oldRole)) {
+		serverRaw, existing, err = existingSetupConfig(cfgPath)
+	}
+	if err == nil && hasClientRole(o.Role) {
+		clientRaw, err = readSetupProfile(clientPath, &oldClient)
+		if err == nil {
+			oldClient.Token, err = securestore.UnprotectString(oldClient.Token)
+		}
+	}
+	if err != nil {
+		finishInstall(fmt.Errorf("기존 설정을 읽을 수 없어 설치를 중단했습니다: %w", err))
+		return
+	}
+	if o.Role == 2 && ((strings.TrimSpace(o.HostURL) == "" && oldClient.HostURL == "") || (strings.TrimSpace(o.Token) == "" && oldClient.Token == "")) {
+		finishInstall(fmt.Errorf("관리 PC의 Host URL과 API 토큰을 확인하세요."))
+		return
+	}
+
+	hostInstalled, err := installedHostService(o.InstallDir, dataDir)
+	if err != nil {
+		finishInstall(err)
+		return
+	}
+	if hasServerRole(oldRole) && !hostInstalled {
+		finishInstall(fmt.Errorf("기존 Host의 Windows 서비스 소유권을 확인할 수 없습니다. 기존 예약 작업은 보존합니다."))
+		return
+	}
+	if !hostInstalled && hasServerRole(o.Role) {
+		for _, name := range legacyTaskNames() {
+			if taskExists(name) {
+				finishInstall(fmt.Errorf("기존 시작 작업 %q의 역할을 먼저 확인하세요. 중복 실행을 방지하기 위해 새 Host 등록을 중단했습니다.", name))
+				return
+			}
+		}
+	}
+	clientExe := filepath.Join(o.InstallDir, "GeumyiServerCenter.exe")
+	writeRun := changeClientStartup(oldRole, o)
+	if writeRun {
+		registered, err := installedClientRun(clientExe)
+		if err != nil {
+			finishInstall(err)
+			return
+		}
+		writeRun = registered != (hasClientRole(o.Role) && o.AutoStartClient)
+	}
+	// A previous manual transition may own an absent Run value. Even a
+	// no-op delete is harmless, but registering it would invalidate restore.
+	releaseMode, modeErr := guardOperatingMode(hostInstalled != hasServerRole(o.Role), writeRun)
 	if modeErr != nil {
 		finishInstall(modeErr)
 		return
 	}
 	defer releaseMode()
+	if hostInstalled && serviceState() != "RUNNING" {
+		finishInstall(fmt.Errorf("실행 중인 기존 Host 서비스를 확인할 수 없어 업데이트를 중단했습니다."))
+		return
+	}
 
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		finishInstall(err)
@@ -421,22 +472,28 @@ func doInstall(o InstallOptions) {
 		finishInstall(fmt.Errorf("운영 모드 관리자를 설치하지 못했습니다: %w", err))
 		return
 	}
-	if hasServerRole(oldRole) && o.Role == 2 {
+	if hostInstalled && o.Role == 2 {
 		backupLegacyTasks(dataDir)
-		if data, e := os.ReadFile(filepath.Join(dataDir, "server.json")); e == nil {
-			backupDir := filepath.Join(dataDir, "Backup")
-			_ = os.MkdirAll(backupDir, 0755)
-			_ = os.WriteFile(filepath.Join(backupDir, "server-before-client-role-"+time.Now().Format("20060102-150405")+".json"), data, 0600)
+		if serverRaw != nil {
+			if err := backupSetupConfig(cfgPath, serverRaw, "server-before-client-role-*.json"); err != nil {
+				finishInstall(err)
+				return
+			}
 		}
+	}
+
+	if hostInstalled {
 		setProgress(5, "기존 서버를 저장하고 정상 종료하는 중...", "")
 		if err := gracefulHostShutdownForTransition(); err != nil {
 			finishInstall(err)
 			return
 		}
 	}
-
 	setProgress(8, "기존 Server Center 구성 정리 중...", "")
-	prepareForUpgradeAll()
+	if _, err := installedClientProcesses(clientExe, true); err != nil {
+		finishInstall(fmt.Errorf("기존 Client 종료 확인 실패: %w", err))
+		return
+	}
 
 	// A dedicated Windows profile belongs only to the dedicated Server PC role.
 	// Switching to Client-only or Both restores the user's previous Windows settings.
@@ -447,16 +504,16 @@ func doInstall(o InstallOptions) {
 	}
 
 	// Remove role-exclusive components before adding the target role components.
-	if o.Role == 1 {
+	if o.Role == 1 && hasClientRole(oldRole) {
 		removeClientComponent(o.InstallDir)
-	} else if o.Role == 2 {
+	} else if o.Role == 2 && hostInstalled {
 		removeServerComponent(o.InstallDir, dataDir)
 	}
 
 	_ = os.MkdirAll(o.InstallDir, 0755)
 	setProgress(18, "Geumyi Server Center v5 설치 중...", "")
 	mustExtract("payload/GeumyiServerCenter.ico", filepath.Join(o.InstallDir, "GeumyiServerCenter.ico"))
-	mustExtract("payload/README-v5.2.0.txt", filepath.Join(o.InstallDir, "README-v5.2.0.txt"))
+	mustExtract("payload/README-v5.2.1.txt", filepath.Join(o.InstallDir, "README-v5.2.1.txt"))
 	_ = os.Remove(filepath.Join(o.InstallDir, "README-v4.3.0.txt"))
 	if hasClientRole(o.Role) {
 		mustExtract("payload/GeumyiServerCenter.exe", filepath.Join(o.InstallDir, "GeumyiServerCenter.exe"))
@@ -468,7 +525,6 @@ func doInstall(o InstallOptions) {
 		copyFile(self, filepath.Join(o.InstallDir, "GeumyiServerCenter-Setup.exe"))
 	}
 
-	existing := readExistingServerConfig(filepath.Join(dataDir, "server.json"))
 	token := existing.APIToken
 	if token == "" {
 		token = randomToken()
@@ -482,7 +538,7 @@ func doInstall(o InstallOptions) {
 		installManagedPlugins(dataDir)
 		java := findJavaExecutable()
 		cfg = ServerConfig{Bind: "127.0.0.1", Port: 8787, APIToken: token, AllowLoopbackNoAuth: true, MobileEnabled: o.Remote, PairingTTLSeconds: 300, AutoStartAgent: true, Agent: AgentConfig{HealthURL: "http://127.0.0.1:8877/health", StateURL: "http://127.0.0.1:8877/state", WorkingDir: agentDir, JavaPath: java, JarName: "GeumyiStatusAgent-0.5.4.jar"}, Update: defaultUpdateConfig(dataDir), Servers: []Server{{ID: "wild", Name: "금이 야생", JavaPort: 25565, RCONPort: 25575, BedrockPort: 19132, GDSAPIPort: 8766, Path: o.WildPath, PathFile: `C:\ProgramData\MinecraftServer\server_path.txt`, StartCommand: "start.bat", AutoStart: true, RestartOnCrash: true}, {ID: "playground", Name: "금이 놀이터", JavaPort: 25566, RCONPort: 25576, BedrockPort: 19133, GDSAPIPort: 8765, Path: o.PlayPath, PathFile: `C:\ProgramData\MinecraftPlaygroundServer\server_path.txt`, StartCommand: "start.bat", AutoStart: true, RestartOnCrash: true}}}
-		if len(existing.Servers) > 0 {
+		if serverRaw != nil {
 			previous := existing
 			previous.Servers = append([]Server(nil), existing.Servers...)
 			for i := range previous.Servers {
@@ -499,7 +555,9 @@ func doInstall(o InstallOptions) {
 			if previous.Port == 0 {
 				previous.Port = 8787
 			}
-			previous.Bind = "127.0.0.1"
+			if previous.Bind == "" {
+				previous.Bind = "127.0.0.1"
+			}
 			previous.MobileEnabled = o.Remote
 			if previous.PairingTTLSeconds < 60 || previous.PairingTTLSeconds > 3600 {
 				previous.PairingTTLSeconds = 300
@@ -507,29 +565,23 @@ func doInstall(o InstallOptions) {
 			cfg = previous
 			cfg.APIToken = token
 		}
-		cfgFile := filepath.Join(dataDir, "server.json")
-		if data, e := os.ReadFile(cfgFile); e == nil {
-			backupDir := filepath.Join(dataDir, "Backup")
-			_ = os.MkdirAll(backupDir, 0755)
-			if e = os.WriteFile(filepath.Join(backupDir, "server-before-v5.2.0-"+time.Now().Format("20060102-150405")+".json"), data, 0600); e != nil {
-				finishInstall(e)
-				return
-			}
-		}
 		cfg.MobileEnabled = o.Remote
 		if cfg.PairingTTLSeconds < 60 || cfg.PairingTTLSeconds > 3600 {
 			cfg.PairingTTLSeconds = 300
 		}
 		cfg.Update = normalizeUpdateConfig(cfg.Update, dataDir)
 		hostURL = fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-		writeServerConfig(filepath.Join(dataDir, "server.json"), cfg)
+		if err := saveSetupConfig(cfgPath, serverRaw, cfg); err != nil {
+			finishInstall(err)
+			return
+		}
 
 		setProgress(45, "방화벽 · Windows Service · 자동 복구 구성 중...", "")
-		backupLegacyTasks(dataDir)
-		deleteLegacyTasks()
-		if e := createHostService(filepath.Join(o.InstallDir, "GeumyiServerHost.exe"), filepath.Join(dataDir, "server.json")); e != nil {
-			finishInstall(e)
-			return
+		if !hostInstalled {
+			if e := createHostService(filepath.Join(o.InstallDir, "GeumyiServerHost.exe"), filepath.Join(dataDir, "server.json")); e != nil {
+				finishInstall(e)
+				return
+			}
 		}
 		if cfg.MobileEnabled {
 			addFirewallRule()
@@ -537,7 +589,7 @@ func doInstall(o InstallOptions) {
 			removeFirewallRule()
 		}
 		addMinecraftFirewallRules(cfg)
-		writePairingFile(dataDir, token)
+		writePairingFile(dataDir, token, cfg.Port)
 
 		if o.Role == 1 && o.DedicatedOptimize {
 			setProgress(58, "전용 서버 PC Windows 설정 최적화 중...", "")
@@ -558,8 +610,6 @@ func doInstall(o InstallOptions) {
 	}
 
 	if o.Role == 2 {
-		cdir := filepath.Join(envOr("APPDATA", envOr("LOCALAPPDATA", ".")), "GeumyiServerCenter")
-		oldClient := readExistingClientConfig(filepath.Join(cdir, "client.json"))
 		hostURL = strings.TrimRight(strings.TrimSpace(o.HostURL), "/")
 		token = strings.TrimSpace(o.Token)
 		if hostURL == "" {
@@ -576,14 +626,23 @@ func doInstall(o InstallOptions) {
 
 	if hasClientRole(o.Role) {
 		setProgress(72, "트레이 전용 Client 설정 중...", "")
-		cdir := filepath.Join(envOr("APPDATA", envOr("LOCALAPPDATA", ".")), "GeumyiServerCenter")
-		_ = os.MkdirAll(cdir, 0755)
-		writeClientConfig(filepath.Join(cdir, "client.json"), ClientConfig{HostURL: hostURL, Token: token})
+		protected, err := securestore.ProtectString(token, false)
+		if err == nil {
+			err = saveSetupProfile(clientPath, clientRaw, ClientConfig{HostURL: hostURL, Token: protected})
+		}
+		if err != nil {
+			finishInstall(err)
+			return
+		}
 		createShortcuts(filepath.Join(o.InstallDir, "GeumyiServerCenter.exe"), filepath.Join(o.InstallDir, "GeumyiServerCenter.ico"))
-		setClientAutostart(filepath.Join(o.InstallDir, "GeumyiServerCenter.exe"), o.AutoStartClient)
 	} else {
-		setClientAutostart("", false)
 		removeShortcuts()
+	}
+	if writeRun {
+		if err := setClientAutostart(clientExe, hasClientRole(o.Role) && o.AutoStartClient); err != nil {
+			finishInstall(err)
+			return
+		}
 	}
 
 	registerUninstall(o.InstallDir)
@@ -596,7 +655,10 @@ func doInstall(o InstallOptions) {
 	if o.Role == 1 && o.DedicatedOptimize {
 		dedicated = true
 	}
-	writeRoleState(dataDir, o.Role, dedicated)
+	if err := writeRoleState(dataDir, roleRaw, o.Role, dedicated); err != nil {
+		finishInstall(err)
+		return
+	}
 	setupLog("install complete")
 	time.Sleep(250 * time.Millisecond)
 	finishInstall(nil)
@@ -734,34 +796,12 @@ func backupLegacyTasks(dataDir string) {
 		}
 	}
 }
-func deleteLegacyTasks() {
-	for _, name := range legacyTaskNames() {
-		c := exec.Command("schtasks.exe", "/Change", "/TN", name, "/DISABLE")
-		hideCmd(c)
-		_ = c.Run()
-		c = exec.Command("schtasks.exe", "/Delete", "/TN", name, "/F")
-		hideCmd(c)
-		_ = c.Run()
-	}
-}
 func legacyTaskNames() []string {
 	return []string{"Minecraft Server", "MC Server Console", "MC Web Manager", "Minecraft Playground Server", "MC Playground Server Console", "MC Playground Web Manager", "Geumyi Status Agent", "GeumyiStatusAgent", "Geumyi Server Host", hostTaskName}
 }
 func safeName(s string) string {
 	r := strings.NewReplacer("\\", "_", "/", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 	return r.Replace(s)
-}
-func createHostTask(exe, cfg string) error {
-	c := exec.Command("schtasks.exe", "/Delete", "/TN", hostTaskName, "/F")
-	hideCmd(c)
-	_ = c.Run()
-	ps := fmt.Sprintf(`$a=New-ScheduledTaskAction -Execute '%s' -Argument '--config "%s"';$t=New-ScheduledTaskTrigger -AtStartup;$t.Delay='PT15S';$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;$s=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;Register-ScheduledTask -TaskName '%s' -Action $a -Trigger $t -Principal $p -Settings $s -Force|Out-Null`, psQuote(exe), psQuote(cfg), hostTaskName)
-	c = exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps)
-	hideCmd(c)
-	if out, e := c.CombinedOutput(); e != nil {
-		return fmt.Errorf("Host 작업 등록 실패: %w %s", e, string(out))
-	}
-	return nil
 }
 func findJavaExecutable() string {
 	pd := envOr("PROGRAMDATA", `C:\ProgramData`)
@@ -787,15 +827,15 @@ func removeFirewallRule() {
 		_ = c.Run()
 	}
 }
-func writePairingFile(dataDir, token string) {
+func writePairingFile(dataDir, token string, port int) {
 	host := preferredLANIPv4()
 	if host == "" {
 		host = "SERVER_PC_IP"
 	}
 	tail := tailscaleIPv4()
-	text := "Geumyi Server Center Pairing (PRIVATE)\r\nHostURL=http://" + host + ":8787\r\nToken=" + token + "\r\n"
+	text := "Geumyi Server Center Pairing (PRIVATE)\r\nHostURL=http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "\r\nToken=" + token + "\r\n"
 	if tail != "" {
-		text += "TailscaleURL=http://" + tail + ":8787\r\n"
+		text += "TailscaleURL=http://" + net.JoinHostPort(tail, strconv.Itoa(port)) + "\r\n"
 	}
 	_ = os.WriteFile(filepath.Join(dataDir, "PAIRING.txt"), []byte(text), 0600)
 }
@@ -819,17 +859,26 @@ func createShortcuts(exe, icon string) {
 		_ = c.Run()
 	}
 }
-func setClientAutostart(exe string, on bool) {
-	key := `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-	if on {
-		c := exec.Command("reg.exe", "ADD", key, "/v", "Geumyi Server Center", "/t", "REG_SZ", "/d", `"`+exe+`" --background`, "/f")
-		hideCmd(c)
-		_ = c.Run()
-	} else {
-		c := exec.Command("reg.exe", "DELETE", key, "/v", "Geumyi Server Center", "/f")
-		hideCmd(c)
-		_ = c.Run()
+func setClientAutostart(exe string, on bool) error {
+	registered, err := installedClientRun(exe)
+	if err != nil || registered == on {
+		return err
 	}
+	key := `HKCU\` + clientRunKey
+	var c *exec.Cmd
+	if on {
+		c = exec.Command("reg.exe", "ADD", key, "/v", "Geumyi Server Center", "/t", "REG_SZ", "/d", `"`+exe+`" --background`, "/f")
+	} else {
+		c = exec.Command("reg.exe", "DELETE", key, "/v", "Geumyi Server Center", "/f")
+	}
+	hideCmd(c)
+	if err := c.Run(); err != nil {
+		return err
+	}
+	if registered, err = installedClientRun(exe); err != nil || registered != on {
+		return fmt.Errorf("Client 로그인 시작 설정을 확인하지 못했습니다.")
+	}
+	return nil
 }
 func registerUninstall(dir string) {
 	key := `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\GeumyiServerCenter`
@@ -867,7 +916,18 @@ func runUninstall() {
 		dir = filepath.Dir(self)
 	}
 	oldRole := detectInstalledRole(dataDir, dir)
-	if hasServerRole(oldRole) {
+	hostInstalled, err := installedHostService(dir, dataDir)
+	if err != nil || (hasServerRole(oldRole) && !hostInstalled) {
+		setupLog("uninstall stopped: Host identity not verified")
+		return
+	}
+	release, err := guardOperatingMode(hostInstalled, true)
+	if err != nil {
+		setupLog("uninstall stopped: " + err.Error())
+		return
+	}
+	defer release()
+	if hostInstalled {
 		// Best effort graceful drain. If it fails, never force-kill Minecraft Java.
 		if e := gracefulHostShutdownForTransition(); e != nil {
 			setupLog("uninstall aborted for data safety: " + e.Error())
@@ -877,16 +937,43 @@ func runUninstall() {
 			return
 		}
 	}
-	prepareForUpgradeAll()
+	client := filepath.Join(dir, "GeumyiServerCenter.exe")
+	if _, err := installedClientProcesses(client, true); err != nil {
+		setupLog("uninstall stopped: Client identity not verified")
+		return
+	}
+	if err := setClientAutostart(client, false); err != nil {
+		setupLog("uninstall stopped: " + err.Error())
+		return
+	}
 	restoreDedicatedServerProfile(dataDir)
-	removeServerComponent(dir, dataDir)
-	removeClientComponent(dir)
+	if hostInstalled {
+		removeServerComponent(dir, dataDir)
+	}
+	if hasClientRole(oldRole) {
+		removeClientComponent(dir)
+	}
 	_ = os.Remove(filepath.Join(dataDir, roleStateFile))
 	c := exec.Command("reg.exe", "DELETE", `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\GeumyiServerCenter`, "/f")
 	hideCmd(c)
 	_ = c.Run()
-	cmd := fmt.Sprintf(`timeout /t 2 /nobreak >nul & rmdir /s /q "%s"`, dir)
-	_ = exec.Command("cmd.exe", "/C", "start", "", "cmd.exe", "/C", cmd).Start()
+	// A custom install directory can also contain operator files or worlds.
+	// Remove shipped files individually. Windows only removes the directory
+	// below if the last file was the installed Setup executable.
+	for _, name := range []string{operatingModeName, "GeumyiServerCenter.ico", "README-v" + version + ".txt", "README.txt"} {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+	setup := filepath.Join(dir, "GeumyiServerCenter-Setup.exe")
+	if self, err := os.Executable(); err == nil && strings.EqualFold(filepath.Clean(self), setup) {
+		const cleanup = `$ErrorActionPreference='Stop'; $p=Get-Process -Id ([int]$env:GSC_SETUP_PID) -ErrorAction SilentlyContinue; if($p){if(!$p.WaitForExit(30000)){exit 1}}; [IO.File]::Delete($env:GSC_SETUP_FILE); $d=[IO.Path]::GetDirectoryName($env:GSC_SETUP_FILE); if(![IO.Directory]::EnumerateFileSystemEntries($d).GetEnumerator().MoveNext()){[IO.Directory]::Delete($d,$false)}`
+		cleanupCmd := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", cleanup)
+		cleanupCmd.Env = append(os.Environ(), "GSC_SETUP_PID="+strconv.Itoa(os.Getpid()), "GSC_SETUP_FILE="+setup)
+		hideCmd(cleanupCmd)
+		_ = cleanupCmd.Start()
+	} else {
+		_ = os.Remove(setup)
+		_ = os.Remove(dir) // succeeds only for an empty directory
+	}
 }
 
 func launchInstalled(dir string) {
@@ -1008,26 +1095,6 @@ func normalizeUpdateConfig(c UpdateConfig, dataDir string) UpdateConfig {
 	return c
 }
 
-func writeServerConfig(path string, c ServerConfig) {
-	disk := c
-	protected, err := securestore.ProtectString(c.APIToken, true)
-	if err != nil {
-		panic(err)
-	}
-	disk.APIToken = protected
-	writeJSON(path, disk)
-}
-
-func writeClientConfig(path string, c ClientConfig) {
-	disk := c
-	protected, err := securestore.ProtectString(c.Token, false)
-	if err != nil {
-		panic(err)
-	}
-	disk.Token = protected
-	writeJSON(path, disk)
-}
-
 func installManagedPlugins(dataDir string) {
 	dir := filepath.Join(dataDir, "ManagedPlugins")
 	_ = os.MkdirAll(dir, 0755)
@@ -1077,16 +1144,12 @@ func deleteHostService() {
 }
 
 func createHostService(exe, cfg string) error {
-	deleteHostService()
 	bin := fmt.Sprintf(`"%s" --service --config "%s"`, exe, cfg)
-	c := exec.Command("sc.exe", "create", hostServiceName, "binPath=", bin, "start=", "auto", "DisplayName=", "Geumyi Server Center Host")
+	c := exec.Command("sc.exe", "create", hostServiceName, "binPath=", bin, "start=", "delayed-auto", "DisplayName=", "Geumyi Server Center Host")
 	hideCmd(c)
 	if out, err := c.CombinedOutput(); err != nil {
 		return fmt.Errorf("Windows Service 등록 실패: %w %s", err, strings.TrimSpace(string(out)))
 	}
-	c = exec.Command("sc.exe", "config", hostServiceName, "start=", "delayed-auto")
-	hideCmd(c)
-	_ = c.Run()
 	c = exec.Command("sc.exe", "description", hostServiceName, "Geumyi Server Center Host Service - Minecraft management core")
 	hideCmd(c)
 	_ = c.Run()

@@ -1183,7 +1183,6 @@ func openAppWindow(u string) {
 		}
 		c := exec.Command(p, "--user-data-dir="+browserProfile(), "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--app="+u, "--start-maximized")
 		if e := c.Start(); e == nil {
-			trackDashboardBrowser(c.Process.Pid)
 			go func() { _ = c.Wait() }()
 			return
 		}

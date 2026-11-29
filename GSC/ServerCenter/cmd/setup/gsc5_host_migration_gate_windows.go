@@ -20,8 +20,6 @@ import (
 // 5.0.0-beta.1 was built from 4.5.1 Stable, not the separately installed
 // 4.5.2 Canary experiment. The gate is NOT permission to install in production:
 // operator backup, rollback, port ownership and live QA remain mandatory.
-const gsc5MigrationHealthURL = "http://127.0.0.1:8787/api/health"
-
 type gsc5ExistingHostHealth struct {
 	OK         bool   `json:"ok"`
 	Version    string `json:"version"`
@@ -55,7 +53,7 @@ func gsc5MigrationDecision(role int, storedVersion string, health gsc5ExistingHo
 	}
 	// Keep the migration path for each released Stable and allow same-version repair.
 	switch health.Version {
-	case "4.5.1", "5.0.0", "5.1.0", "5.1.1", version:
+	case "4.5.1", "5.0.0", "5.1.0", "5.1.1", "5.2.0", version:
 		return nil
 	default:
 		return fmt.Errorf("existing Host version %q has no approved GSC upgrade path", health.Version)
@@ -128,7 +126,8 @@ func gsc5GuardExistingHostBeforeInstall(role int, dataDir, installDir string) er
 	if isGSC452CanaryVersion(stored) {
 		return gsc5MigrationDecision(role, stored, gsc5ExistingHostHealth{}, false)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	health, err := gsc5ReadExistingHostHealth(client, gsc5MigrationHealthURL)
+	client := setupHostHTTPClient(5 * time.Second)
+	defer client.CloseIdleConnections()
+	health, err := gsc5ReadExistingHostHealth(client, setupHostURL(dataDir)+"/api/health")
 	return gsc5MigrationDecision(role, stored, health, err == nil)
 }

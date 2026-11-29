@@ -12,9 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"geumyi/servercenter/internal/appwindow"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,11 +21,6 @@ import (
 )
 
 var clientExiting atomic.Bool
-
-var (
-	browserPIDMu sync.Mutex
-	browserPIDs  = map[int]struct{}{}
-)
 
 func clientConfigSnapshot() ClientConfig {
 	clientConfigMu.RLock()
@@ -37,29 +31,6 @@ func setClientConfigLocked(c ClientConfig) { cfg = c }
 func browserProfile() string               { return filepath.Join(filepath.Dir(cfgPath), "DashboardProfile") }
 func hiddenClientCommand(c *exec.Cmd) {
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-}
-
-// trackDashboardBrowser remembers every Edge root process started by this client.
-// Chromium may replace its original root process, so shutdown also matches the
-// isolated --user-data-dir and local --app URL as a fallback.
-func trackDashboardBrowser(pid int) {
-	if pid <= 0 {
-		return
-	}
-	browserPIDMu.Lock()
-	browserPIDs[pid] = struct{}{}
-	browserPIDMu.Unlock()
-}
-
-func dashboardBrowserPIDs() []int {
-	browserPIDMu.Lock()
-	defer browserPIDMu.Unlock()
-	out := make([]int, 0, len(browserPIDs))
-	for pid := range browserPIDs {
-		out = append(out, pid)
-	}
-	sort.Ints(out)
-	return out
 }
 
 func runHostTask() error {
@@ -160,54 +131,8 @@ func shutdownClientFailed(e error) {
 	showBalloon("전체 종료 미완료", e.Error(), true)
 }
 
-func psQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
-
 func closeDashboardBrowsers() error {
-	profile := psQuote(browserProfile())
-	pids := dashboardBrowserPIDs()
-	pidText := ""
-	for i, pid := range pids {
-		if i > 0 {
-			pidText += ","
-		}
-		pidText += fmt.Sprintf("%d", pid)
-	}
-	// Kill only Edge processes belonging to the isolated GSC profile or roots
-	// launched by this client. Never use taskkill /IM msedge.exe.
-	ps := fmt.Sprintf(`$ErrorActionPreference='SilentlyContinue';
-$profile='%s';$roots=@(%s);$app='--app=http://127.0.0.1:%d';
-function Get-GSCTargets {
-  @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
-    $cl=$_.CommandLine;
-    ($roots -contains [int]$_.ProcessId) -or
-    ($cl -and $cl.IndexOf('--user-data-dir='+$profile,[StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-    ($cl -and $cl.IndexOf('--user-data-dir="'+$profile+'"',[StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-    ($cl -and $cl.IndexOf($app,[StringComparison]::OrdinalIgnoreCase) -ge 0)
-  })
-}
-$targets=@(Get-GSCTargets);
-foreach($p in $targets){try{$gp=Get-Process -Id $p.ProcessId -ErrorAction Stop;if($gp.MainWindowHandle -ne 0){$null=$gp.CloseMainWindow()}}catch{}}
-Start-Sleep -Milliseconds 700;
-$targets=@(Get-GSCTargets);
-foreach($p in $targets){& taskkill.exe /PID $p.ProcessId /T /F 1>$null 2>$null}
-$until=(Get-Date).AddSeconds(5);
-do { if(@(Get-GSCTargets).Count -eq 0){exit 0}; Start-Sleep -Milliseconds 120 } while((Get-Date) -lt $until);
-exit 17`, profile, pidText, personalClientPort())
-	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
-	defer cancel()
-	c := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps)
-	hiddenClientCommand(c)
-	if out, e := c.CombinedOutput(); e != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("관리창 종료 시간이 초과되었습니다")
-		}
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("관리창 종료 실패: %s", msg)
-		}
-		return fmt.Errorf("관리창 종료 실패: %w", e)
-	}
-	return nil
+	return appwindow.Close(browserProfile(), strings.TrimRight(localURL, "/"))
 }
 
 func requestClientQuit() {

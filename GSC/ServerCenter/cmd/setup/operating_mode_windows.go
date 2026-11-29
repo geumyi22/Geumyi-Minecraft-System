@@ -20,14 +20,24 @@ import (
 	"unsafe"
 )
 
-const operatingModeName = "GMS_OperatingMode_v3.0.1.exe"
-const recoveryInUse = "운영 모드 관리자의 중단된 작업을 복구하거나 기존 모드로 복원한 후 다시 실행하세요."
+const operatingModeName = "GMS_OperatingMode_v3.0.2.exe"
+const recoveryInUse = "운영 모드 복구 기록과 요청한 변경이 겹칩니다. 관리자의 백업 상태와 설치 옵션을 확인하세요."
 
 // Read only the identities needed to tell if Setup would invalidate v3's backup.
 // A completed restore leaves a valid empty journal, which does not block updates.
-func checkOperatingModeJournal(path string, fullSetup, replacesLegacyTasks bool) error {
+func checkOperatingModeJournal(path string, changesHostService, changesClientRun bool) error {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
+		files, readErr := os.ReadDir(filepath.Dir(path))
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return errors.New("운영 모드 백업 폴더를 확인할 수 없습니다.")
+		}
+		for _, file := range files {
+			name := strings.ToLower(file.Name())
+			if strings.HasPrefix(name, "before-") && strings.HasSuffix(name, ".json") {
+				return errors.New("백업이 있으나 현재 복구 기록이 없습니다. 운영 모드 관리자에서 확인하세요.")
+			}
+		}
 		return nil
 	}
 	if err != nil {
@@ -52,21 +62,10 @@ func checkOperatingModeJournal(path string, fullSetup, replacesLegacyTasks bool)
 		return errors.New(recoveryInUse)
 	}
 	for _, e := range j.Owned {
-		if e.Kind == "Service" && strings.EqualFold(e.Id, hostServiceName) {
+		if changesHostService && e.Kind == "Service" && strings.EqualFold(e.Id, hostServiceName) {
 			return errors.New(recoveryInUse)
 		}
-		if e.Kind == "Task" {
-			names := []string{hostTaskName, "Geumyi Server Host"}
-			if fullSetup && replacesLegacyTasks {
-				names = legacyTaskNames()
-			}
-			for _, name := range names {
-				if strings.EqualFold(e.Id, `\`+name) {
-					return errors.New(recoveryInUse)
-				}
-			}
-		}
-		if fullSetup && e.Kind == "Run" {
+		if changesClientRun && e.Kind == "Run" {
 			// v3 Id stores hive/view/key/name/physical key in UTF-16 Base64.
 			parts := strings.Split(e.Id, "|")
 			if len(parts) != 5 {
@@ -110,7 +109,7 @@ func operatingModeJournalPath() string {
 
 // v3 holds this same mutex across each change. Keep it for the install/update
 // so that a new transition cannot start after the journal preflight.
-func guardOperatingMode(fullSetup, replacesLegacyTasks bool) (func(), error) {
+func guardOperatingMode(changesHostService, changesClientRun bool) (func(), error) {
 	kernel := syscall.NewLazyDLL("kernel32.dll")
 	name, _ := syscall.UTF16PtrFromString(`Global\GMS-OperatingMode-v1`)
 	runtime.LockOSThread()
@@ -127,7 +126,7 @@ func guardOperatingMode(fullSetup, replacesLegacyTasks bool) (func(), error) {
 		return nil, errors.New("기존 운영 모드 창이나 진행 중인 전환이 있습니다. 작업을 마치고 다시 시도하세요.")
 	}
 	release := func() { kernel.NewProc("ReleaseMutex").Call(h); syscall.CloseHandle(handle); runtime.UnlockOSThread() }
-	if err := checkOperatingModeJournal(operatingModeJournalPath(), fullSetup, replacesLegacyTasks); err != nil {
+	if err := checkOperatingModeJournal(operatingModeJournalPath(), changesHostService, changesClientRun); err != nil {
 		release()
 		return nil, err
 	}

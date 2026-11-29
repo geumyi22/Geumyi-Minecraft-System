@@ -172,6 +172,10 @@ func (m *selfUpdateMetadata) restore() error {
 // ReplaceFile preserves the existing destination's ACL rather than deleting
 // role.json and recreating it with inherited permissions.
 func replaceSelfUpdateRole(path string, b []byte) error {
+	return writeSetupMetadata(path, b, true)
+}
+
+func writeSetupMetadata(path string, b []byte, existing bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".gsc-role-*.tmp")
 	if err != nil {
 		return err
@@ -197,6 +201,10 @@ func replaceSelfUpdateRole(path string, b []byte) error {
 	if err != nil {
 		return err
 	}
+	if !existing {
+		// MoveFile refuses to replace a destination created during setup.
+		return syscall.MoveFile(src, dst)
+	}
 	ok, _, callErr := syscall.NewLazyDLL("kernel32.dll").NewProc("ReplaceFileW").Call(uintptr(unsafe.Pointer(dst)), uintptr(unsafe.Pointer(src)), 0, 0, 0, 0)
 	if ok == 0 {
 		return fmt.Errorf("replace role metadata: %w", callErr)
@@ -209,6 +217,10 @@ func readSelfUpdateVersionValue() (selfUpdateVersionValue, error) {
 }
 
 func readSelfUpdateVersionAt(root syscall.Handle, keyPath string) (selfUpdateVersionValue, error) {
+	return readSetupRegistryValue(root, keyPath, "DisplayVersion")
+}
+
+func readSetupRegistryValue(root syscall.Handle, keyPath, valueName string) (selfUpdateVersionValue, error) {
 	var value selfUpdateVersionValue
 	path, err := syscall.UTF16PtrFromString(keyPath)
 	if err != nil {
@@ -224,7 +236,10 @@ func readSelfUpdateVersionAt(root syscall.Handle, keyPath string) (selfUpdateVer
 	}
 	defer syscall.RegCloseKey(key)
 	value.KeyExists = true
-	name, _ := syscall.UTF16PtrFromString("DisplayVersion")
+	name, err := syscall.UTF16PtrFromString(valueName)
+	if err != nil {
+		return value, err
+	}
 	var size uint32
 	err = syscall.RegQueryValueEx(key, name, nil, &value.Type, nil, &size)
 	if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
@@ -234,7 +249,7 @@ func readSelfUpdateVersionAt(root syscall.Handle, keyPath string) (selfUpdateVer
 		return value, err
 	}
 	if size > 64*1024 {
-		return value, errors.New("uninstall version is unexpectedly large")
+		return value, errors.New("registry value is unexpectedly large")
 	}
 	value.Exists = true
 	if size > 0 {

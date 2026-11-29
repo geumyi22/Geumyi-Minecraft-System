@@ -148,7 +148,11 @@ func usableHostTask(raw []byte, host, config string, automatic bool) bool {
 		} `xml:"Actions"`
 		Triggers struct {
 			Items []struct {
+				XMLName xml.Name
 				Enabled *bool `xml:"Enabled"`
+				Start string `xml:"StartBoundary"`
+				End string `xml:"EndBoundary"`
+				User string `xml:"UserId"`
 			} `xml:",any"`
 		} `xml:"Triggers"`
 	}
@@ -175,7 +179,10 @@ func usableHostTask(raw []byte, host, config string, automatic bool) bool {
 		return true
 	}
 	for _, trigger := range task.Triggers.Items {
-		if trigger.Enabled == nil || *trigger.Enabled {
+		// A calendar, event, time-bounded or user-specific trigger is not
+		// permission for a dashboard opening now to start a stopped Host.
+		if (trigger.XMLName.Local == "BootTrigger" || trigger.XMLName.Local == "LogonTrigger") &&
+			(trigger.Enabled == nil || *trigger.Enabled) && trigger.Start == "" && trigger.End == "" && trigger.User == "" {
 			return true
 		}
 	}

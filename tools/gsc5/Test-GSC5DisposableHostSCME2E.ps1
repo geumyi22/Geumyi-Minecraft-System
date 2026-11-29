@@ -40,8 +40,13 @@ if (@(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyC
 }
 $root = Join-Path $env:RUNNER_TEMP ("gsc5-disposable-host-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $root | Out-Null
-$exe = Join-Path $root 'GeumyiServerHost.exe'
-$config = Join-Path $root 'server.json'
+$filesRoot = Join-Path $root 'ProgramFiles'
+$dataRoot = Join-Path $root 'ProgramData'
+$install = Join-Path $filesRoot 'Geumyi Server Center'
+$data = Join-Path $dataRoot 'GeumyiServerCenter'
+New-Item -ItemType Directory -Force -Path $install,$data | Out-Null
+$exe = Join-Path $install 'GeumyiServerHost.exe'
+$config = Join-Path $data 'server.json'
 Copy-Item -LiteralPath $hostExe -Destination $exe -ErrorAction Stop
 if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $hostExe -Algorithm SHA256).Hash) {
@@ -153,6 +158,35 @@ try {
         throw 'No-server/no-agent test config was modified unexpectedly'
     }
     Write-Host 'GSC5_DISPOSABLE_REAL_HOST_SCM_AND_AUTH_E2E_PASS'
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GeumyiServerCenter') {
+        throw 'Refusing helper test with pre-existing GSC uninstall registration'
+    }
+    # The already-running real service is demand-started. Run the actual
+    # candidate Setup helper for an in-place same-version repair in isolation.
+    $setup = Join-Path $env:GITHUB_WORKSPACE 'GSC/ServerCenter/dist/GeumyiServerCenter-v5.2.1-Setup.exe'
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $setup
+    $info.Arguments = '--self-update'
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.EnvironmentVariables['ProgramFiles'] = $filesRoot
+    $info.EnvironmentVariables['ProgramData'] = $dataRoot
+    $configHash = (Get-FileHash -LiteralPath $config).Hash
+    $aclBefore = (& $sc sdshow $service | Out-String).Trim()
+    $proc = [Diagnostics.Process]::Start($info)
+    if (-not $proc.WaitForExit(120000) -or $proc.ExitCode -ne 0) { throw 'Setup helper did not finish' }
+    $report = Get-Content -LiteralPath (Join-Path $data 'Updates/gsc-self-update-last.json') -Raw | ConvertFrom-Json
+    if ($report.status -ne 'success' -or $report.host_health -ne $true -or $report.metadata_updated -ne $true) {
+        throw ('Manual service update failed: ' + $report.status + ' ' + $report.error)
+    }
+    $after = Get-CimInstance Win32_Service -Filter "Name='Geumyi Server Center Host'"
+    if ($after.State -ne 'Running' -or $after.StartMode -ne 'Manual' -or $after.PathName -ne $bin -or
+        $aclBefore -ne (& $sc sdshow $service | Out-String).Trim()) { throw 'Manual service policy or identity changed' }
+    if ($configHash -ne (Get-FileHash -LiteralPath $config).Hash -or
+        (Get-FileHash -LiteralPath $hostExe).Hash -ne (Get-FileHash -LiteralPath (Join-Path $report.backup_dir 'GeumyiServerHost.exe')).Hash) {
+        throw 'Existing Host backup or config mismatch'
+    }
+    Write-Host 'GSC_MANUAL_RUNNING_SELFUPDATE_SCM_ACL_CONFIG_BACKUP_PASS'
 } finally {
     if ($registered) {
         try { & $sc stop $service 2>&1 | Out-Null } catch {}

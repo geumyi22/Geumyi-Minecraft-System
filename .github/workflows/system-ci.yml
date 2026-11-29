@@ -642,6 +642,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  existing-manual-upgrade:
+    name: Upgrade 5.2.0 with a manual Host and no Client login registration
+    needs: gsc-package
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: gsc-5.2.1-ci
+          path: candidate-package
+      - shell: pwsh
+        run: ./tools/gsc5/Test-ExistingManualGscUpgrade.ps1 -PackageDir candidate-package
+
   bedrock-foundation:
     name: Day 10 / Bedrock dependency staging
     runs-on: windows-latest
