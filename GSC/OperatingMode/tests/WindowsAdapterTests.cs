@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Xml;
 using Microsoft.Win32;
+using Microsoft.CSharp;
+using System.CodeDom.Compiler;
 
 namespace GmsMode
 {
@@ -43,6 +46,9 @@ namespace GmsMode
                     k.SetValue("unrelated","notepad.exe "+Q(host),RegistryValueKind.String);
                     k.SetValue("fake cmd","cmd.exe /c echo "+Q(host),RegistryValueKind.String);
                     k.SetValue("opaque","cmd.exe /c C:\\Ops\\launch.cmd",RegistryValueKind.String);
+                    string[] ordinary={"Drive","OneDrive","Logitech","Tailscale","ProtonVPN","Medal","TranslucentTB","카카오톡"};
+                    foreach (string name in ordinary)
+                        k.SetValue(name,Q(Path.Combine(box,name+".exe"))+" --label GMS",RegistryValueKind.String);
                     adapters.ScanRun(entries,notes);
                     Check(entries.Count==1 && entries[0].Kind=="Run","Run parser filters misleading arguments and deduplicates shared HKCU views");
                     Check(notes.Any(x=>x.Contains("opaque")),"unnamed opaque script launcher flagged in review notes without exposing arguments");
@@ -56,6 +62,8 @@ namespace GmsMode
                     k.DeleteValue("fixture");
                     adapters.Write(e,e.Before);
                     Check(k.GetValueKind("fixture")==RegistryValueKind.ExpandString && (string)k.GetValue("fixture",null,RegistryValueOptions.DoNotExpandEnvironmentNames)==cmd,"exact data and registry type restored");
+                    Check(ordinary.All(name=>(string)k.GetValue(name)==Q(Path.Combine(box,name+".exe"))+" --label GMS" &&
+                        k.GetValueKind(name)==RegistryValueKind.String),"all eight ordinary startup fixture values and types survive the full apply/restore cycle");
                 }
                 string lnk=Path.Combine(startup,"fixture.lnk");
                 dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
@@ -74,6 +82,7 @@ namespace GmsMode
                 File.Delete(lnk);
                 adapters.Write(entry,entry.Before);
                 Check(WindowsEntries.FileHash(lnk)==original,"startup .lnk restores byte-for-byte");
+                TestApproval(baseKey,install,startup,common,cmd,lnk);
                 string proxy=Directory.CreateDirectory(Path.Combine(box,"proxy")).FullName;
                 string java=Path.Combine(box,"java.exe"); File.WriteAllText(java,"inert");
                 File.WriteAllText(Path.Combine(proxy,"velocity.jar"),"inert");
@@ -95,6 +104,7 @@ namespace GmsMode
                 Check(owner.Command("cmd.exe /c "+Q(start))==null,"modified mixed-purpose launcher refused despite approved directory");
                 TestLegacyCopies(box);
                 TestTaskMemory(adapters,host);
+                TestDay10Tasks(box);
                 Console.WriteLine("Total: "+checkedCases);
                 return 0;
             }
@@ -105,6 +115,129 @@ namespace GmsMode
                 // box is newly created under the supplied QA directory, never a live GMS root.
                 Directory.Delete(box,true);
             }
+        }
+        static void TestApproval(string baseKey,string install,string startup,string common,string cmd,string link)
+        {
+            string qa=baseKey+@"\approval\";
+            var a=new WindowsEntries(new[]{install},qa,startup,common);
+            var entries=new List<Entry>();
+            var notes=new List<string>();
+            byte[] on=new byte[12]; on[0]=2;
+            byte[] off=new byte[12]; off[0]=3; off[4]=17;
+            string linkName=Path.GetFileName(link);
+            using (var run=Registry.CurrentUser.CreateSubKey(qa+"Run"))
+            using (var once=Registry.CurrentUser.CreateSubKey(qa+"RunOnce"))
+            using (var approved=Registry.CurrentUser.CreateSubKey(qa+@"Explorer\StartupApproved\Run"))
+            using (var folder=Registry.CurrentUser.CreateSubKey(qa+@"Explorer\StartupApproved\StartupFolder"))
+            {
+                foreach (string name in new[]{"active","disabled","bad-type","future"}) run.SetValue(name,cmd);
+                once.SetValue("disabled",cmd);
+                approved.SetValue("active",on); approved.SetValue("disabled",off);
+                approved.SetValue("bad-type","uncertain"); approved.SetValue("future",new byte[12]);
+                folder.SetValue(linkName,off);
+                a.ScanRun(entries,notes); a.ScanStartup(entries,notes);
+                Check(entries.Count==2 && entries.All(e=>e.Kind=="Run") && entries.Any(e=>e.Label.Contains("RunOnce")),
+                    "disabled/unknown Run and startup-folder approval excluded, same-name RunOnce kept separate");
+                Check(WindowsEntries.ApprovalGroup("HKLM","32","Run")=="Run32" &&
+                    WindowsEntries.ApprovalGroup("HKLM","64","Run")=="Run" && WindowsEntries.ApprovalGroup("HKCU","32","Run")=="Run",
+                    "machine WOW64 Run approval distinguished from native and shared user Run");
+                var active=entries.Single(e=>e.Label.Contains("active"));
+                approved.SetValue("active",off);
+                Check(Refused(()=>a.Write(active,active.After)) && (string)run.GetValue("active")==cmd,
+                    "approval disabled after preview blocks removal of the active Run value");
+                approved.SetValue("active",on); a.Write(active,active.After);
+                approved.SetValue("active",off); a.Write(active,active.Before);
+                Check(((byte[])approved.GetValue("active")).SequenceEqual(off) && (string)run.GetValue("active")==cmd,
+                    "restoring an owned Run registration retains the user's subsequent disabled approval bytes");
+                folder.SetValue(linkName,on); entries.Clear(); a.ScanStartup(entries,notes);
+                var eLink=entries.Single();
+                folder.SetValue(linkName,new byte[]{2});
+                Check(Refused(()=>a.Write(eLink,eLink.After)) && File.Exists(link),"unknown approval after preview keeps the startup shortcut in place");
+                folder.SetValue(linkName,on); a.Write(eLink,eLink.After); a.Write(eLink,eLink.Before);
+                Check(((byte[])folder.GetValue(linkName)).SequenceEqual(on) && ((byte[])approved.GetValue("disabled")).SequenceEqual(off) &&
+                    (string)approved.GetValue("bad-type")=="uncertain","Run and StartupFolder approval data preserved byte-for-byte");
+            }
+        }
+        // The synthetic PE carries the Oracle shim resource fields. A real junction
+        // is created only inside the test directory. Neither Java nor a task is run.
+        static void MakeShim(string target)
+        {
+            string outFile=Path.Combine(target,"shimconsole.exe");
+            using (var compiler=new CSharpCodeProvider())
+            {
+                var options=new CompilerParameters(new[]{"System.dll"},outFile);
+                options.GenerateExecutable=true;
+                var compiled=compiler.CompileAssemblyFromSource(options,
+                    "using System.Reflection; [assembly: AssemblyTitle(\"Java Platform SE binary\")] "+
+                    "[assembly: AssemblyCompany(\"Oracle Corporation\")] class Stub { static void Main() {} }");
+                if (compiled.Errors.HasErrors) throw new InvalidOperationException(compiled.Errors[0].ToString());
+            }
+            File.Move(outFile,Path.Combine(target,"java.exe"));
+        }
+        static void Junction(string alias,string target)
+        {
+            string command="New-Item -ItemType Junction -Path $env:GMS_QA_LINK -Target $env:GMS_QA_DEST -ErrorAction Stop | Out-Null";
+            var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),
+                "-NoProfile -NonInteractive -EncodedCommand "+Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(command)));
+            start.CreateNoWindow=true; start.UseShellExecute=false;
+            start.EnvironmentVariables["GMS_QA_LINK"]=alias;
+            start.EnvironmentVariables["GMS_QA_DEST"]=target;
+            using (var child=Process.Start(start)) { child.WaitForExit(); if (child.ExitCode!=0) throw new IOException("QA junction creation failed."); }
+        }
+        static void TestDay10Tasks(string box)
+        {
+            string pd=Path.Combine(box,"ProgramData"),common=Path.Combine(box,"Common Files");
+            string vendor=Path.Combine(common,@"Oracle\Java");
+            string target=Directory.CreateDirectory(Path.Combine(vendor,"javapath_target_607390")).FullName;
+            string alias=Path.Combine(vendor,"javapath");
+            string shim=Path.Combine(alias,"java.exe");
+            MakeShim(target);
+            Junction(alias,target);
+            try
+            {
+                string root=Directory.CreateDirectory(Path.Combine(pd,"GeumyiServerCenter")).FullName;
+                var owner=new WindowsOwnership(new[]{root},pd,new[]{common});
+                var a=new WindowsEntries(new[]{root},"",box,box,owner);
+                string reason;
+                Check(JavaLauncher.Image(shim,new[]{common})==Path.Combine(target,"java.exe") &&
+                    JavaLauncher.IsShim(Path.Combine(target,"java.exe"),new[]{common}),"Oracle alias and physical WMI shim identity resolve to the same local image");
+                Check(JavaLauncher.Image(shim,new[]{box})==null,"identical Oracle path outside a trusted Common Files root refused");
+                foreach (string id in new[]{"wild","playground","other"})
+                {
+                    string task=@"\Geumyi Day10 Velocity "+id;
+                    string dir=Directory.CreateDirectory(owner.Day10Directory(id)).FullName;
+                    string jar=Path.Combine(dir,"velocity.jar");
+                    File.WriteAllText(jar,"inert"); File.WriteAllText(Path.Combine(dir,"velocity.toml"),"inert");
+                    var doc=new XmlDocument();
+                    doc.LoadXml("<Task xmlns='http://schemas.microsoft.com/windows/2004/02/mit/task'><Triggers><BootTrigger/></Triggers>"+
+                        "<Actions><Exec><Command/><Arguments>-Xms256M -Xmx512M -jar velocity.jar</Arguments><WorkingDirectory/></Exec></Actions></Task>");
+                    var action=doc.GetElementsByTagName("Exec")[0];
+                    action["Command"].InnerText=shim; action["WorkingDirectory"].InnerText=dir;
+                    Check(a.RegisteredTaskProof(task,doc,out reason)==jar,"stock Day10 boot task + junction + working directory + relative jar identified for "+id);
+                    Check(a.RegisteredTaskProof(@"\Microsoft\Windows\AppxDeploymentClient\UCPD velocity",doc,out reason)==null &&
+                        a.RegisteredTaskProof(@"\mICROSOFT\Windows\Diagnosis\RecommendedTroubleshootingScanner",doc,out reason)==null,
+                        "Windows protected task paths excluded even with identical GMS actions for "+id);
+                    Check(Refused(()=>a.Read(new Entry {Kind="Task",Id=@"\Microsoft\Windows\AppxDeploymentClient\UCPD velocity",Before=doc.OuterXml})),
+                        "journal cannot access a Windows protected task");
+                    string sibling=id=="wild"?"playground":"wild";
+                    Check(a.RegisteredTaskProof(@"\Geumyi Day10 Velocity "+sibling,doc,out reason)==null,"Day10 task cannot claim sibling directory "+id);
+                    action["WorkingDirectory"].InnerText="";
+                    Check(a.RegisteredTaskProof(task,doc,out reason)==null,"relative jar without scheduler working directory rejected for "+id);
+                    action["WorkingDirectory"].InnerText=dir;
+                    action["Arguments"].InnerText="-javaagent:other -jar velocity.jar";
+                    Check(a.RegisteredTaskProof(task,doc,out reason)==null,"ambiguous java arguments rejected for "+id);
+                }
+                var visibilityNotes=new List<string>();
+                a.NoteMissingDay10(new HashSet<string>(StringComparer.OrdinalIgnoreCase){@"\Geumyi Day10 Velocity WILD"},visibilityNotes);
+                Check(visibilityNotes.Count==2 && visibilityNotes.Any(n=>n.Contains("playground")) &&
+                    visibilityNotes.Any(n=>n.Contains("other")),"invisible Day10 tasks with validated assets receive separate missing-or-inaccessible diagnostics");
+            }
+            finally { Directory.Delete(alias,false); }
+            string outside=Directory.CreateDirectory(Path.Combine(box,"javapath_target_607390")).FullName;
+            File.Copy(Path.Combine(target,"java.exe"),Path.Combine(outside,"java.exe"));
+            Junction(alias,outside);
+            try { Check(JavaLauncher.Image(shim,new[]{common})==null,"Oracle-named junction redirected outside the vendor directory rejected"); }
+            finally { Directory.Delete(alias,false); }
         }
         static void TestLegacyCopies(string box)
         {

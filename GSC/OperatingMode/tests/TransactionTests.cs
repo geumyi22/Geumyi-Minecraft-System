@@ -57,7 +57,14 @@ internal static class TransactionTests
         File.WriteAllBytes(world,new byte[]{0,5,90,201,240,19});
         string initial=Digest(world);
         using (b.Disk.Lock()) Check(Blocked(delegate { using (b.Disk.Lock()) {} }),"concurrent writer is refused");
+        var emptyPreview = b.Disk.Load();
+        Check(b.Disk.LoadReviewed(emptyPreview).Owned.Count == 0 && b.Run(false) == 0 &&
+            Directory.GetFiles(b.Disk.Folder, "*.json").Length == 0, "empty restore does not create a baseline or modify settings");
         Check(b.Run(true,a,c,excluded)==2 && b.Read(a)==a.After && b.Read(c)==c.After,"apply selected fixture entries");
+        Check(Blocked(()=>b.Disk.LoadReviewed(emptyPreview)), "a stale empty review cannot authorize a new record");
+        var reviewed = b.Disk.Load();
+        var altered = b.Disk.Load(); altered.Owned[0].Proof = "changed proof"; b.Disk.Save(altered);
+        Check(Blocked(()=>b.Disk.LoadReviewed(reviewed)), "same keys with changed proof invalidate the restore preview");
         string[] saved=Directory.GetFiles(b.Disk.Folder,"before-*.json");
         Check(saved.Length==1 && File.ReadAllText(saved[0]).Contains("automatic"),"before-image backup recorded");
         Check(b.Run(true,excluded)==0 && b.Disk.Load().Owned.Count==2,"repeat preview is a no-op");
@@ -70,8 +77,9 @@ internal static class TransactionTests
         var failAfterWrite=new Engine(b.Disk,b.Read,delegate(Entry e,string state) {
             b.Write(e,state); if (e.Id=="B" && state==e.After) throw new IOException("injected post-write failure");
         });
-        Check(Blocked(()=>failAfterWrite.Run(b.Disk.Load(),new[]{a,c},NoRoots,true,"b")) &&
-            b.Read(a)==a.Before && b.Read(c)==c.Before && b.Disk.Load().Pending=="","post-write failure rolls back all attempted changes");
+        Check(Blocked(()=>failAfterWrite.Run(b.Disk.Load(),new[]{a,c},new[]{"additional root"},true,"b")) &&
+            b.Read(a)==a.Before && b.Read(c)==c.Before && b.Disk.Load().Pending=="" && b.Disk.Load().Roots.Length==0,
+            "post-write failure rolls back attempted changes and trust roots");
         b.Run(true,a,c);
         var failRestore=new Engine(b.Disk,b.Read,delegate(Entry e,string state) {
             b.Write(e,state); if (e.Id=="A" && state==e.Before) throw new IOException("injected restore failure");
@@ -96,6 +104,10 @@ internal static class TransactionTests
         var duplicate=new[]{a,a};
         Check(Blocked(()=>b.Run(true,duplicate)) && b.Read(a)==a.Before,"duplicate keys fail in preflight");
         Check(Digest(world)==initial && b.Read(excluded)=="original-unrelated","world sentinel and unrelated Java fixture preserved");
+        string current = Path.Combine(b.Disk.Folder, "current.json");
+        File.Move(current,current+".fixture");
+        Check(Blocked(()=>b.Disk.Load()),"a missing current record with surviving backups is not reported as empty");
+        File.Move(current+".fixture",current);
         var foreign=b.Disk.Load(); foreign.Machine="other-machine"; b.Disk.Save(foreign);
         Check(Blocked(()=>b.Disk.Load()),"foreign-machine journal rejected");
     }

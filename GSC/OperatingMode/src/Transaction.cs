@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.Serialization.Json;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 
@@ -34,6 +35,9 @@ namespace GmsMode
         public int Schema = 3;
         public string Machine = Environment.MachineName, Sid = Disk.Sid(), Boot = "", Pending = "";
         public string[] Roots = new string[0];
+        // Older schema-3 records have no pre-operation root list.
+        public string[] PriorRoots;
+        internal string ReviewedDigest;
         public List<Entry> Owned = new List<Entry>(), Steps = new List<Entry>(), Next = new List<Entry>();
         public int Intent;
         public string NextBoot = "";
@@ -88,17 +92,27 @@ namespace GmsMode
         const long MaxJournalBytes = 64L * 1024 * 1024;
         public Journal Load()
         {
-            if (!Directory.Exists(Folder)) return new Journal();
+            try { File.GetAttributes(Folder); }
+            catch (FileNotFoundException) { return new Journal(); }
+            catch (DirectoryNotFoundException) { return new Journal(); }
             if (protect) ValidateFolder();
             try
             {
                 if ((File.GetAttributes(Current) & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("복구 기록의 경로를 확인해 주세요.");
             }
-            catch (FileNotFoundException) { return new Journal(); }
+            catch (FileNotFoundException)
+            {
+                if (Directory.EnumerateFiles(Folder, "before-*.json").Any())
+                    throw new IOException("백업 파일이 있으나 현재 복구 기록(current.json)이 없습니다. 백업을 보존하고 상태를 확인하세요.");
+                return new Journal();
+            }
             using (var stream = File.OpenRead(Current))
             {
                 if (stream.Length > MaxJournalBytes) throw new IOException("복구 기록이 너무 큽니다.");
+                string digest;
+                using (var sha = SHA256.Create()) digest = Convert.ToBase64String(sha.ComputeHash(stream));
+                stream.Position = 0;
                 var j = (Journal)Codec().ReadObject(stream);
                 if (j == null || j.Schema != 3 || j.Machine != Environment.MachineName || j.Roots == null ||
                     j.Steps == null || j.Next == null || j.Owned == null || j.Intent < 0 || j.Intent > j.Steps.Count ||
@@ -106,8 +120,16 @@ namespace GmsMode
                     throw new IOException("복구 기록의 버전, PC 또는 트랜잭션 정보가 일치하지 않습니다.");
                 if (j.Sid != Sid() && (j.Owned.Count != 0 || j.Pending != ""))
                     throw new IOException("원래 적용한 Windows 계정으로 열어 주세요. 사용자별 시작 항목을 보호합니다.");
+                j.ReviewedDigest = digest;
                 return j;
             }
+        }
+        internal Journal LoadReviewed(Journal preview)
+        {
+            var current = Load();
+            if (preview == null || preview.ReviewedDigest != current.ReviewedDigest)
+                throw new IOException("미리보기 이후 복구 기록이 변경되었습니다. 다시 검사하세요.");
+            return current;
         }
         void WriteNew(string path, Journal value)
         {
@@ -136,6 +158,11 @@ namespace GmsMode
             try { WriteNew(temporary,journal); File.Move(temporary,Path.Combine(Folder,name)); }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
+        internal void EnsureBaseline(Journal journal)
+        {
+            // Keep a committed empty baseline if the first backup or intent write is interrupted.
+            if (!File.Exists(Current)) Save(journal);
+        }
         public IDisposable Lock()
         {
             Prepare();
@@ -163,7 +190,7 @@ namespace GmsMode
         }
         static void Clear(Journal j)
         {
-            j.Steps = new List<Entry>(); j.Next = new List<Entry>(); j.Pending = ""; j.Intent = 0; j.NextBoot = "";
+            j.Steps = new List<Entry>(); j.Next = new List<Entry>(); j.Pending = ""; j.Intent = 0; j.NextBoot = ""; j.PriorRoots = null;
         }
         public void Recover(Journal j)
         {
@@ -184,6 +211,7 @@ namespace GmsMode
             }
             if (conflicts.Count != 0)
                 throw new IOException("복구 보류 " + conflicts.Count + "건 · " + String.Join(", ", conflicts));
+            if (j.PriorRoots != null) j.Roots = j.PriorRoots;
             Clear(j); disk.Save(j);
         }
         public int Run(Journal j, IList<Entry> preview, string[] roots, bool applying, string boot)
@@ -218,7 +246,8 @@ namespace GmsMode
                 next.Clear();
             }
             if (steps.Count == 0 && (applying || j.Owned.Count == 0)) return 0;
-            j.Sid = Disk.Sid(); j.Roots = roots; j.Pending = applying ? "apply" : "restore";
+            disk.EnsureBaseline(j);
+            j.Sid = Disk.Sid(); j.PriorRoots = j.Roots; j.Roots = roots; j.Pending = applying ? "apply" : "restore";
             j.NextBoot = applying ? boot : ""; j.Steps = steps; j.Intent = 0; j.Next = next.Values.ToList();
             disk.Backup(j); disk.Save(j);
             try

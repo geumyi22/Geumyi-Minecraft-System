@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $compiler)) { throw 'Windows x64용 .NET Framew
 $common = @('/nologo','/warn:4','/warnaserror+','/platform:x64','/optimize+','/codepage:65001',
   '/reference:System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Management.dll,System.ServiceProcess.dll,System.Xml.dll,Microsoft.CSharp.dll,System.Web.Extensions.dll,System.Runtime.Serialization.dll,System.Security.dll')
 $sources = @(Get-ChildItem -LiteralPath $src -Filter '*.cs' -File | Sort-Object Name | ForEach-Object FullName)
-$exe = Join-Path $bin 'GMS_OperatingMode_v3.0.1.exe'
+$exe = Join-Path $bin 'GMS_OperatingMode_v3.0.2.exe'
 & $compiler @common '/target:winexe' "/win32manifest:$src\app.manifest" "/out:$exe" @sources
 if ($LASTEXITCODE) { throw "EXE compile failed ($LASTEXITCODE)." }
 Write-Output "BUILT $exe"

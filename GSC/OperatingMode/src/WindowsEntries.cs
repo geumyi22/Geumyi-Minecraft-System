@@ -15,9 +15,9 @@ namespace GmsMode
     {
         readonly WindowsOwnership owner;
         internal const string RunBase = @"SOFTWARE\Microsoft\Windows\CurrentVersion\";
-        internal WindowsEntries(string[] roots, string registryBase, string startup, string common)
+        internal WindowsEntries(string[] roots, string registryBase, string startup, string common, WindowsOwnership ownership=null)
         {
-            owner = new WindowsOwnership(roots);
+            owner = ownership ?? new WindowsOwnership(roots);
             runBase = registryBase;
             startupDirs = new[]{startup, common};
         }
@@ -65,6 +65,7 @@ namespace GmsMode
             ScanStartup(rows,notes);
             ScanTasks(rows,notes);
             ScanServices(rows,notes);
+            notes.Add("Run·시작 폴더는 등록 상태를 표시합니다. Windows 시작 승인 정보는 조회만 하며, 실제 앱 실행은 다음 로그인 후 확인하세요.");
             notes.Add("현재 계정·전체 사용자 항목을 검사했습니다. 다른 계정의 Run/시작 폴더, 그룹 정책, WMI 구독, 타사 감독·컨테이너, 해석할 수 없는 스크립트는 별도 확인이 필요합니다.");
             return rows;
         }
@@ -104,6 +105,38 @@ namespace GmsMode
             }
             finally { Marshal.FreeHGlobal(p); }
         }
+        internal static string ApprovalGroup(string hive,string view,string leaf)
+        {
+            if (leaf=="RunOnce") return null;
+            if (leaf=="StartupFolder") return leaf;
+            if (leaf!="Run") throw Invalid();
+            return hive=="HKLM" && view=="32"?"Run32":"Run";
+        }
+        // Explorer approval values are not a public Windows schema. Accept the
+        // observed 12-byte enabled image. Unknown formats remain review-only.
+        // RunOnce is a separate registration mechanism with no Run approval.
+        string ApprovalBlock(string hive,string view,string leaf,string name)
+        {
+            string group=ApprovalGroup(hive,view,leaf);
+            if (group==null) return null;
+            string path=runBase+@"Explorer\StartupApproved\"+group;
+            foreach (string scope in hive=="HKLM"?new[]{"HKCU","HKLM"}:new[]{"HKCU"})
+            {
+                using (var registry=BaseKey(scope,"64"))
+                using (var key=registry.OpenSubKey(path,false))
+                {
+                    if (key==null || !key.GetValueNames().Contains(name,CI)) continue;
+                    if (key.GetValueKind(name)!=RegistryValueKind.Binary) return "Windows 시작 승인 형식 미확인";
+                    byte[] bytes=key.GetValue(name,null,RegistryValueOptions.DoNotExpandEnvironmentNames) as byte[];
+                    if (bytes==null || bytes.Length!=12)
+                        return "Windows 시작 승인 형식 미확인";
+                    uint state=BitConverter.ToUInt32(bytes,0);
+                    if (state==3) return "Windows 시작 승인 사용 안 함";
+                    if (state!=2 || bytes.Skip(4).Any(b=>b!=0)) return "Windows 시작 승인 상태 미확인";
+                }
+            }
+            return null;
+        }
         internal void ScanRun(List<Entry> rows,List<string> notes)
         {
             var visited = new HashSet<string>(CI);
@@ -134,6 +167,8 @@ namespace GmsMode
                                         notes.Add("수동 확인 · "+area+" · "+n+" (실행 대상 미확인)");
                                     continue;
                                 }
+                                string blocked=ApprovalBlock(hive,view,leaf,n);
+                                if (blocked!=null) { notes.Add(area+" · "+n+" · "+blocked+" (조회 전용)"); continue; }
                                 rows.Add(Item("Run",Pack(hive,view,leaf,n,phys),area+" · "+n,proof,Pack(kind.ToString(),raw),"absent","시작 값 백업 후 해제"));
                             }
                             catch (Exception ex) { Note(notes,area+" · "+n,ex); }
@@ -169,7 +204,11 @@ namespace GmsMode
                 if (exists && (k.GetValueKind(id[3])!=kind || (k.GetValue(id[3],null,RegistryValueOptions.DoNotExpandEnvironmentNames) as string)!=before[1])) throw Invalid();
                 string now=exists ? e.Before : e.After;
                 if (next==null || next==now) return now;
-                if (next==e.After) k.DeleteValue(id[3],true);
+                if (next==e.After)
+                {
+                    if (ApprovalBlock(id[0],id[1],id[2],id[3])!=null) throw Invalid();
+                    k.DeleteValue(id[3],true);
+                }
                 else k.SetValue(id[3],before[1],kind);
                 k.Flush();
                 return next;
@@ -198,6 +237,8 @@ namespace GmsMode
                         {
                             string proof=owner.StartupFile(file);
                             if (proof==null) { notes.Add("시작 폴더 자동 변경 제외 · "+n+" (대상 별도 확인)"); continue; }
+                            string blocked=ApprovalBlock(i==0?"HKCU":"HKLM","64","StartupFolder",n);
+                            if (blocked!=null) { notes.Add("시작 폴더 · "+n+" · "+blocked+" (조회 전용)"); continue; }
                             if (File.Exists(SavedFile(file)) || Directory.Exists(SavedFile(file))) { notes.Add("백업 경로 충돌 · "+n); continue; }
                             rows.Add(Item("Startup",Pack(i.ToString(),n), (i==0?"사용자":"공용")+" 시작 폴더 · "+n,proof,FileHash(file),"parked","시작 폴더 밖에 원본 파일 보관"));
                         }
@@ -222,6 +263,7 @@ namespace GmsMode
             if (next==null || next==now) return now;
             if (here)
             {
+                if (ApprovalBlock(id[0]=="0"?"HKCU":"HKLM","64","StartupFolder",id[1])!=null) throw Invalid();
                 Directory.CreateDirectory(archive);
                 if (!WindowsOwnership.PlainPath(archive)) throw Invalid();
                 File.Move(file,saved);

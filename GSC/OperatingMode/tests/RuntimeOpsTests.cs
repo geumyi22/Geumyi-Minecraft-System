@@ -44,17 +44,19 @@ namespace GmsMode
                         if (line == "Authorization: Bearer " + FakeToken) auth = true;
                     Require(auth, "missing fixture bearer");
                     if (routes[i].StartsWith("POST")) Require(input.Read() == '{' && input.Read() == '}', "missing JSON body");
-                    string status = mode == "redirect" ? "302 Found" : mode == "conflict" ? "409 Conflict" : "200 OK";
+                    string status = mode == "redirect" ? "302 Found" : mode == "conflict" ? "409 Conflict" : i == 0 ? "202 Accepted" : "200 OK";
                     string body = i == 1 && mode == "failure" ? "{\"phase\":\"failed\"}" :
+                        i == 0 && mode == "bad-start" ? "{\"phase\":\"idle\"}" :
+                        i == 3 && mode == "bad-finish" ? "{\"ok\":false}" :
                         i == 2 ? "{\"phase\":\"ready\"}" : i == 3 ? "{\"ok\":true}" : "{\"phase\":\"stopping\"}";
                     string reply = "HTTP/1.0 " + status + "\r\nContent-Type: application/json\r\n" +
                         (mode == "redirect" ? "Location: http://127.0.0.1:1/not-followed\r\n" : "") +
                         "Content-Length: " + body.Length + "\r\n\r\n" + body;
                     byte[] bytes = Encoding.ASCII.GetBytes(reply);
                     stream.Write(bytes, 0, bytes.Length);
-                    if (mode == "redirect" || mode == "conflict" || (mode == "failure" && i == 1)) return 0;
+                    if (mode == "redirect" || mode == "conflict" || mode == "bad-start" || (mode == "failure" && i == 1)) return 0;
                 }
-                return 0;
+                return mode == "crash-at-exit" ? 31 : 0;
             }
             finally { listener.Stop(); }
         }
@@ -83,11 +85,12 @@ namespace GmsMode
                     else
                     {
                         Require(problem != null, "unexpected success");
-                        string expected = mode == "foreign" ? "리스너" : mode == "redirect" ? "302" : mode == "conflict" ? "409" : "실패";
+                        string expected = mode == "foreign" ? "리스너" : mode == "redirect" ? "302" : mode == "conflict" ? "409" :
+                            mode == "bad-start" ? "종료 시작" : mode == "bad-finish" ? "완료 응답" : mode == "crash-at-exit" ? "오류 코드 31" : "실패";
                         Require(problem.Message.Contains(expected), "wrong failure stage: " + problem.Message);
                         Require(!problem.ToString().Contains(FakeToken), "credential in error");
                     }
-                    Require(child.WaitForExit(5000) && child.ExitCode == 0, "invalid fixture behavior");
+                    Require(child.WaitForExit(5000) && child.ExitCode == (mode == "crash-at-exit" ? 31 : 0), "invalid fixture behavior");
                     Console.WriteLine("PASS runtime loopback " + mode + " (OS peer PID checked " + proofs + " times)");
                 }
                 finally
@@ -98,11 +101,29 @@ namespace GmsMode
             }
         }
 
+        static void ProcessRelationships()
+        {
+            var launcher = new RuntimeOps.ProcessRow { Pid=101, Created=100, VerifiedJava=true, Shim=true,
+                Args = new[]{@"C:\Oracle\javapath\java.exe","-Xms256M","-Xmx512M","-jar","velocity.jar"} };
+            var jdk = new RuntimeOps.ProcessRow { Pid=102, Parent=101, Created=200, VerifiedJava=true,
+                Args = new[]{@"C:\JDK\bin\java.exe","-Xms256M","-Xmx512M","-jar","velocity.jar"} };
+            var parent = new Dictionary<int,RuntimeOps.ProcessRow> { {101,launcher} };
+            Require(RuntimeOps.ParentEvidence(jdk,parent).Contains("Oracle"),"verified Oracle/JDK pair");
+            jdk.Created=50; Require(RuntimeOps.ParentEvidence(jdk,parent)=="","reused parent PID"); jdk.Created=200;
+            launcher.Shim=false; Require(RuntimeOps.ParentEvidence(jdk,parent)=="","unrelated Java parent");
+            launcher.Shim=true; jdk.Args[4]="other.jar"; Require(RuntimeOps.ParentEvidence(jdk,parent)=="","mismatched launch arguments");
+            launcher.Shim=false; launcher.VerifiedHost=true;
+            Require(RuntimeOps.ParentEvidence(jdk,parent).Contains("GSC Host"),"verified Host direct child");
+            jdk.VerifiedJava=false; Require(RuntimeOps.ParentEvidence(jdk,parent)=="","unverified child");
+            Console.WriteLine("PASS process relationships (Oracle/JDK, PID reuse, unrelated Java, mismatched arguments, Host child and unverified image)");
+        }
+
         public static int Main(string[] args)
         {
             try
             {
                 if (args.Length == 2 && args[0] == "serve") return Serve(args[1]);
+                ProcessRelationships();
                 foreach (bool machine in new[]{true,false})
                 {
                     var scope = machine ? System.Security.Cryptography.DataProtectionScope.LocalMachine : System.Security.Cryptography.DataProtectionScope.CurrentUser;
@@ -114,7 +135,8 @@ namespace GmsMode
                 try { RuntimeOps.HostToken("dpapi-m:invalid"); } catch (InvalidOperationException) { refused=true; }
                 Require(refused, "unreadable protected credential must stop before any request");
                 Console.WriteLine("PASS GSC DPAPI user/machine, legacy and invalid token");
-                foreach (string m in new[]{"success","foreign","redirect","conflict","failure"}) Run(m);
+                foreach (string m in new[]{"success","foreign","redirect","conflict","failure","bad-start","bad-finish","crash-at-exit"}) Run(m);
+                if (args.Length == 1 && args[0] == "--fixtures-only") return 0;
                 var notes = new List<string>();
                 string[] roots = RuntimeOps.Discover(notes);
                 Require(roots.SequenceEqual(roots.OrderBy(p => p, StringComparer.OrdinalIgnoreCase)), "non-deterministic ordering");

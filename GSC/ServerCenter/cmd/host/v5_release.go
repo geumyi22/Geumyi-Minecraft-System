@@ -15,7 +15,7 @@ func apiV5ReleaseInfo(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, map[string]any{
 		"ok": true, "product": "Geumyi Server Center", "version": appVersion,
-		"channel": "stable", "api_compatible_major": 4, "product_major": 5,
+		"channel": "candidate", "api_compatible_major": 4, "product_major": 5,
 		"gscm_version_unchanged":                  true,
 		"velocity_lifecycle_owner":                "windows_task_scheduler",
 		"gsc_owns_velocity_processes":             false,

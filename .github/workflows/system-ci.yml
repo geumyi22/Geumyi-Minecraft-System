@@ -3,7 +3,7 @@ name: System CI
 on:
   workflow_call:
   push:
-    branches: [ main, release/gsc-5.0.0-beta.1 ]
+    branches: [ main, release/gsc-5.0.0-beta.1, candidate/gsc-5.2.1-operating-mode-3.0.2 ]
     paths:
       - 'GSC/ServerCenter/**'
       - 'GSC/OperatingMode/**'
@@ -57,7 +57,7 @@ concurrency:
 
 jobs:
   gsc:
-    name: GSC 5.2.0 / Go test
+    name: GSC 5.2.1 / Go test
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -94,24 +94,25 @@ jobs:
       - name: Inspect production PE and exercise real disposable SCM and Task Scheduler entries
         shell: powershell
         run: |
-          $manager = 'GSC/OperatingMode/bin/GMS_OperatingMode_v3.0.1.exe'
+          $manager = 'GSC/OperatingMode/bin/GMS_OperatingMode_v3.0.2.exe'
           .\GSC\OperatingMode\qa-pe.ps1 -Executable $manager -EvidenceFolder $env:RUNNER_TEMP
           .\tools\gsc5\Test-OperatingModeDisposableWindows.ps1 -Manager $manager
+          .\tools\gsc5\Test-Day10OperatingMode.ps1 -Manager $manager
 
   beta-identity:
-    name: GSC 5.2.0 Stable identity and exclusion audit
+    name: GSC 5.2.1 candidate identity and exclusion audit
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Verify Host Client Setup and catalog match the personal Stable
+      - name: Verify Host Client Setup and catalog match the validation candidate
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json
           from pathlib import Path
-          ver="5.2.0"
+          ver="5.2.1"
           paths={
              "GSC/ServerCenter/cmd/host/main.go":'const appVersion = "'+ver+'"',
              "GSC/ServerCenter/cmd/client/main.go":'const appVersion = "'+ver+'"',
@@ -131,10 +132,10 @@ jobs:
           release=Path("GSC/ServerCenter/cmd/host/v5_release.go").read_text()
           assert "windows_task_scheduler" in release
           assert re.search(r'"automatic_stable_promotion"\s*:\s*false', release)
-          assert re.search(r'"channel"\s*:\s*"stable"', release)
+          assert re.search(r'"channel"\s*:\s*"candidate"', release)
           gate=json.loads(Path("FINAL-RELEASE-GATES.json").read_text(encoding="utf-8"))
           assert gate["release"]["stable_release_allowed"] is False
-          print("GSC5_STABLE_IDENTITY_AND_FORMAL_CLOSURE_LOCK_PASS")
+          print("GSC5_CANDIDATE_IDENTITY_AND_STABLE_LOCK_PASS")
           PY
 
   statusagent:
@@ -521,7 +522,7 @@ jobs:
           PY
 
   gsc-package:
-    name: GSC 5.2.0 / assemble CI Setup
+    name: GSC 5.2.1 / assemble CI Setup
     needs: [gsc, statusagent, gds, gst]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -607,10 +608,10 @@ jobs:
         run: |
           $root = 'GSC/ServerCenter'
           $files = @(
-            "$root/dist/GeumyiServerCenter-v5.2.0-Setup.exe",
+            "$root/dist/GeumyiServerCenter-v5.2.1-Setup.exe",
             "$root/cmd/setup/payload/GeumyiServerHost.exe",
             "$root/cmd/setup/payload/GeumyiServerCenter.exe",
-            "$root/cmd/setup/payload/GMS_OperatingMode_v3.0.1.exe"
+            "$root/cmd/setup/payload/GMS_OperatingMode_v3.0.2.exe"
           )
           foreach ($f in $files) {
             if (-not (Test-Path $f)) { throw "Missing GSC artifact: $f" }
@@ -636,7 +637,7 @@ jobs:
       - name: Upload GSC CI package
         uses: actions/upload-artifact@v7
         with:
-          name: gsc-5.2.0-ci
+          name: gsc-5.2.1-ci
           path: GSC/ServerCenter/dist-ci/*
           if-no-files-found: error
           retention-days: 14
@@ -1269,13 +1270,14 @@ jobs:
   day7-summary:
     name: Component CI + Day 8 foundation summary
     if: always()
-    needs: [beta-identity, gsc, statusagent, gds, gst, technology, chemistry, lobby, network, resourcepacks, gsc-package, bedrock-foundation, release-foundation, release-foundation-windows]
+    needs: [beta-identity, operating-mode, gsc, statusagent, gds, gst, technology, chemistry, lobby, network, resourcepacks, gsc-package, bedrock-foundation, release-foundation, release-foundation-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Require every component job to pass
         shell: bash
         env:
           BETA_IDENTITY: ${{ needs.beta-identity.result }}
+          OPERATING_MODE: ${{ needs.operating-mode.result }}
           GSC: ${{ needs.gsc.result }}
           AGENT: ${{ needs.statusagent.result }}
           GDS: ${{ needs.gds.result }}
@@ -1292,7 +1294,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for name in BETA_IDENTITY GSC AGENT GDS GST TECHNOLOGY CHEMISTRY LOBBY NETWORK RESOURCEPACKS GSC_PACKAGE BEDROCK_FOUNDATION RELEASE_FOUNDATION RELEASE_WINDOWS; do
+          for name in BETA_IDENTITY OPERATING_MODE GSC AGENT GDS GST TECHNOLOGY CHEMISTRY LOBBY NETWORK RESOURCEPACKS GSC_PACKAGE BEDROCK_FOUNDATION RELEASE_FOUNDATION RELEASE_WINDOWS; do
             value="${!name}"
             printf '%-16s %s\n' "$name" "$value"
             if [[ "$value" != "success" ]]; then failed=1; fi

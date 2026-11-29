@@ -94,7 +94,7 @@ function Find-QaWindow([Diagnostics.Process]$process, [string]$requiredLabel = '
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         if ($process.HasExited) { throw "Process $($process.Id) exited early ($($process.ExitCode))." }
-        $hwnd = [GmsWindowQa]::FindVisible($process.Id,'GMS Operating Mode 3.0.1')
+        $hwnd = [GmsWindowQa]::FindVisible($process.Id,'GMS Operating Mode 3.0.2')
         if ($hwnd -ne [IntPtr]::Zero -and ($requiredLabel -eq '' -or [GmsWindowQa]::HasLabel($hwnd,$process.Id,$requiredLabel))) { return $hwnd }
         Start-Sleep -Milliseconds 200
     } while ($clock.Elapsed.TotalSeconds -lt $timeoutSec)
@@ -163,7 +163,7 @@ try {
 } finally {
     foreach ($ownedProcess in $owned) {
         if (-not $ownedProcess.HasExited) {
-            $ownedHwnd=[GmsWindowQa]::FindVisible($ownedProcess.Id,'GMS Operating Mode 3.0.1')
+            $ownedHwnd=[GmsWindowQa]::FindVisible($ownedProcess.Id,'GMS Operating Mode 3.0.2')
             [GmsWindowQa]::CloseTestWindow($ownedHwnd,$ownedProcess.Id)
             if (-not $ownedProcess.WaitForExit(4000)) { $ownedProcess.Kill(); $ownedProcess.WaitForExit(5000) | Out-Null }
         }

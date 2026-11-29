@@ -52,6 +52,33 @@ namespace GmsMode
             }
             return String.Join(" + ",proofs);
         }
+        internal static bool ProtectedTaskPath(string path)
+        {
+            return CI.Equals(path,@"\Microsoft") || path.StartsWith(@"\Microsoft\",StringComparison.OrdinalIgnoreCase);
+        }
+        internal string RegisteredTaskProof(string path,XmlDocument doc,out string reason)
+        {
+            reason="복합 동작 또는 실행 대상 미확인";
+            if (ProtectedTaskPath(path)) { reason="Windows 시스템 작업"; return null; }
+            const string prefix=@"\Geumyi Day10 Velocity ";
+            string id=path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)?path.Substring(prefix.Length):"";
+            if (!Is(id,"wild","playground","other")) return TaskProof(doc);
+            // These three legacy task names are used by GSC. Bind the exact role
+            // to its own working directory instead of attributing a sibling action.
+            var actions=Children(Child(doc.DocumentElement,"Actions"));
+            if (actions.Length!=1 || actions[0].LocalName!="Exec")
+            { reason="Day10 단일 실행 동작 불일치"; return null; }
+            string dir=WindowsOwnership.Local(Val(actions[0],"WorkingDirectory"),null);
+            if (!CI.Equals(dir,owner.Day10Directory(id)))
+            { reason="Day10 역할별 작업 폴더 불일치"; return null; }
+            string target=Val(actions[0],"Command").Trim().Trim('"');
+            if (!Is(Path.GetFileName(target),"java.exe","javaw.exe"))
+            { reason="Day10 Java 실행 파일 미확인"; return null; }
+            string proof=TaskProof(doc);
+            if (!CI.Equals(proof,Path.Combine(dir,"velocity.jar")))
+            { reason="Java 실행기·JAR 인수·등록된 velocity.jar 및 velocity.toml 확인 필요"; return null; }
+            return proof;
+        }
         // Keep the registered XML, including omitted defaults and security metadata.
         // ITaskDefinition.XmlText expands default settings even for an unchanged copy.
         internal static string DisabledTriggers(string before)
@@ -131,16 +158,29 @@ namespace GmsMode
             finally { Release(p); Release(def); }
         }
         static bool SupportedLogon(int n) { return n==2 || n==3 || n==4 || n==5; }
+        static readonly string[] Day10Roles={"wild","playground","other"};
+        internal void NoteMissingDay10(ISet<string> visible,List<string> notes)
+        {
+            foreach (string id in Day10Roles)
+            {
+                string path=@"\Geumyi Day10 Velocity "+id;
+                if (!visible.Contains(path) && owner.HasDay10Assets(id))
+                    notes.Add("Day10 파일 확인 · "+path+" · 현재 권한에서 예약 작업을 확인하지 못했습니다. 미등록 또는 조회 권한 제한일 수 있습니다.");
+            }
+        }
         void ScanTasks(List<Entry> rows,List<string> notes)
         {
             dynamic service=null,root=null;
-            try { service=Scheduler(); root=service.GetFolder(@"\"); FolderRows(service,root,rows,notes); }
+            var visible=new HashSet<string>(CI);
+            try { service=Scheduler(); root=service.GetFolder(@"\"); FolderRows(service,root,rows,notes,visible); }
             catch (Exception ex) { Note(notes,"작업 스케줄러",ex); }
             finally { Release(root); Release(service); }
+            NoteMissingDay10(visible,notes);
         }
-        void FolderRows(dynamic service,dynamic folder,List<Entry> rows,List<string> notes)
+        void FolderRows(dynamic service,dynamic folder,List<Entry> rows,List<string> notes,HashSet<string> visible)
         {
             string directory=(string)folder.Path;
+            if (ProtectedTaskPath(directory)) return;
             dynamic tasks=null,folders=null;
             try
             {
@@ -153,15 +193,17 @@ namespace GmsMode
                     try
                     {
                         t=tasks.Item(i); path=(string)t.Path;
+                        if (CI.Equals(directory,@"\")) visible.Add(path);
                         string raw=(string)t.Xml;
                         XmlDocument doc=Xml(raw);
-                        string proof=TaskProof(doc);
+                        string reason;
+                        string proof=RegisteredTaskProof(path,doc,out reason);
                         if (proof==null)
                         {
                             XmlNode action=Child(doc.DocumentElement,"Actions");
                             if (WindowsOwnership.Hint(path+" "+(action==null?"":action.InnerText)) ||
                                 Children(action).Any(x=>x.LocalName=="Exec" && WindowsOwnership.IndirectProgram(Val(x,"Command"))))
-                                notes.Add("예약 작업 수동 확인 · "+path+" (복합 동작 또는 실행 대상 미확인)");
+                                notes.Add("예약 작업 수동 확인 · "+path+" ("+reason+")");
                             continue;
                         }
                         if (!(bool)t.Enabled) { notes.Add("이미 사용 안 함 · 예약 작업 "+path); continue; }
@@ -183,7 +225,7 @@ namespace GmsMode
                 for (int i=1;i<=count;i++)
                 {
                     dynamic sub=null;
-                    try { sub=folders.Item(i); FolderRows(service,sub,rows,notes); }
+                    try { sub=folders.Item(i); FolderRows(service,sub,rows,notes,visible); }
                     catch (Exception ex) { Note(notes,"예약 작업 하위 "+directory,ex); }
                     finally { Release(sub); }
                 }
@@ -193,8 +235,10 @@ namespace GmsMode
         }
         string TaskAccess(Entry e,string next)
         {
-            if (!e.Id.StartsWith(@"\") || e.Id.EndsWith(@"\") || e.Id.Split('\\').Any(s=>s==".." || s==".")) throw Invalid();
-            string proof=TaskProof(Xml(e.Before));
+            if (String.IsNullOrEmpty(e.Id) || !e.Id.StartsWith(@"\") || ProtectedTaskPath(e.Id) ||
+                e.Id.Contains("/") || e.Id.Substring(1).Split('\\').Any(s=>s=="" || s.Trim()!=s || s==".." || s==".")) throw Invalid();
+            string reason;
+            string proof=RegisteredTaskProof(e.Id,Xml(e.Before),out reason);
             if (proof==null || !CI.Equals(proof,e.Proof)) throw Invalid();
             string exactAfter=DisabledTriggers(e.Before);
             if (exactAfter==null) throw Invalid();

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -14,10 +13,12 @@ namespace GmsMode
         readonly HashSet<string> roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static readonly StringComparer CI = StringComparer.OrdinalIgnoreCase;
         readonly string programData;
+        readonly string[] commonFiles;
         internal WindowsOwnership(IEnumerable<string> input) : this(input,Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)) { }
-        internal WindowsOwnership(IEnumerable<string> input,string dataDir)
+        internal WindowsOwnership(IEnumerable<string> input,string dataDir, string[] commonFileDirs=null)
         {
             programData=dataDir;
+            commonFiles=commonFileDirs ?? JavaLauncher.CommonFiles();
             foreach (string item in input ?? new string[0])
             {
                 string path = Local(item, null);
@@ -44,8 +45,13 @@ namespace GmsMode
         {
             try
             {
-                for (string cur = path; cur != null; cur = Path.GetDirectoryName(cur))
-                    if ((File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0) return false;
+                if (String.IsNullOrEmpty(path)) return false;
+                var components=new Stack<string>();
+                for (string cur=path; cur!=null; cur=Path.GetDirectoryName(cur)) components.Push(cur);
+                // Check parents first. Reading leaf attributes through an untrusted
+                // junction could contact its target before we learn it is a junction.
+                foreach (string part in components)
+                    if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0) return false;
                 return true;
             }
             catch (Exception) { return false; }
@@ -66,7 +72,7 @@ namespace GmsMode
 
         internal static bool Hint(string value)
         {
-            return Regex.IsMatch(value ?? "", @"Geumyi|Minecraft|\bGSCM?\b|Velocity|StatusAgent|MC (?:Playground |Server |Web )", RegexOptions.IgnoreCase);
+            return Regex.IsMatch(value ?? "", @"Geumyi|Minecraft|\b(?:GMS|GSCM?)\b|Velocity|StatusAgent|MC (?:Playground |Server |Web )", RegexOptions.IgnoreCase);
         }
         internal static bool IndirectProgram(string value)
         {
@@ -145,13 +151,11 @@ namespace GmsMode
                 args.Skip(j+2).Any(x=>!CI.Equals(x,"nogui") && !CI.Equals(x,"--nogui"))) return false;
             jar=args[j+1]; return true;
         }
-        static bool JavaExecutable(string path)
-        {
-            if (path==null || !File.Exists(path) || !PlainPath(path)) return false;
-            var v=FileVersionInfo.GetVersionInfo(path);
-            return Regex.IsMatch(v.FileDescription ?? "",@"Java|OpenJDK",RegexOptions.IgnoreCase) &&
-                Regex.IsMatch(v.OriginalFilename ?? "",@"^(javaw?|shimconsole|shimwindow)\.exe$",RegexOptions.IgnoreCase);
-        }
+        internal static string JavaImage(string path) { return JavaLauncher.Image(path,JavaLauncher.CommonFiles()); }
+        internal static bool OracleShim(string path) { return JavaLauncher.IsShim(path,JavaLauncher.CommonFiles()); }
+        internal string Day10Directory(string id) { return Path.Combine(programData,@"GeumyiServerCenter\Network\FourServer",id); }
+        internal bool HasDay10Assets(string id) { return Asset("velocity.jar",Day10Directory(id),false)!=null; }
+        bool JavaExecutable(string path) { return JavaLauncher.Image(path,commonFiles)!=null; }
         bool SimpleServerLauncher(string file)
         {
             if (new FileInfo(file).Length>65536) return false;

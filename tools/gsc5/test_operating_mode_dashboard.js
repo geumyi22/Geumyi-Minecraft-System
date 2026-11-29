@@ -17,7 +17,7 @@ async function check() {
   const controls = Object.fromEntries(['Open','Manual','Restore','Refresh','Availability','Message','HostStart','ClientStart']
     .map(key => ['operatingMode'+key,{disabled:key==='Open',textContent:''}]));
   const calls = [];
-  let status = {available:true,version:'3.0.1',host_start_type:'delayed-automatic',client_autostart:'registered'};
+  let status = {available:true,version:'3.0.2',host_start_type:'delayed-automatic',client_autostart:'registered'};
   let launch;
   const context = vm.createContext({
     $:id=>controls[id],
@@ -35,7 +35,7 @@ async function check() {
   assert.equal(calls.length,1);
   assert.equal(calls[0].url,'/client/operating-mode/status');
   assert.equal(controls.operatingModeHostStart.textContent,'자동 (지연된 시작)');
-  assert.match(controls.operatingModeAvailability.textContent,/3\.0\.1/);
+  assert.match(controls.operatingModeAvailability.textContent,/3\.0\.2/);
   assert.equal(controls.operatingModeClientStart.textContent,'등록됨');
   assert.equal(controls.operatingModeOpen.disabled,false);
   const result=invoke('openOperatingMode');

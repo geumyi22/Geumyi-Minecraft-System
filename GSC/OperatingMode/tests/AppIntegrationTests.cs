@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using GmsMode;
@@ -28,9 +29,48 @@ internal static class AppIntegrationTests
                     Console.WriteLine("Review group: " + (g.Key.Length>35 ? g.Key.Substring(0,35) : g.Key) + " (" + g.Count() + ")");
                 return 0;
             }
-            Integration(); return 0;
+            string fixtureLog = Path.GetTempFileName();
+            try
+            {
+                Log.Location = fixtureLog;
+                ReviewButtons();
+                if (args.Length == 1 && args[0] == "--review-only") return 0;
+                Integration(); return 0;
+            }
+            finally { Log.Location = ""; File.Delete(fixtureLog); }
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+    static void ReviewButtons()
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var s = new Snapshot {
+            Entries = new List<Entry> { new Entry { Eligible=true, Label="Host fixture", Change="Manual", Before="sensitive before", Proof="sensitive proof" } },
+            Processes = new List<string>(), Journal = new Journal()
+        };
+        string audit = String.Join(" ", s.AuditLines());
+        Check(audit.Contains("Host fixture") && audit.Contains("0건") && !audit.Contains("sensitive"),"audit lists candidates and empty journal while omitting private source data");
+        using (var view = new Dashboard(false,""))
+        {
+            typeof(Dashboard).GetField("snapshot", flags).SetValue(view,s);
+            foreach (bool manual in new[]{true,false})
+            {
+                bool seen = false;
+                using (var timer = new System.Windows.Forms.Timer { Interval = 30 })
+                {
+                    timer.Tick += delegate {
+                        foreach (System.Windows.Forms.Form dialog in System.Windows.Forms.Application.OpenForms.Cast<System.Windows.Forms.Form>().ToArray())
+                            if (dialog != view) {
+                                seen = dialog.Text == (manual ? "수동 전환 미리보기" : "기존 설정 복원 확인");
+                                dialog.DialogResult = System.Windows.Forms.DialogResult.Cancel;
+                            }
+                    };
+                    timer.Start();
+                    typeof(Dashboard).GetMethod("Change", flags).Invoke(view,new object[]{manual});
+                }
+                Check(seen,"non-elevated standalone change opens cancellable preview before UAC: " + (manual?"manual":"restore"));
+            }
+        }
     }
     static void Integration()
     {

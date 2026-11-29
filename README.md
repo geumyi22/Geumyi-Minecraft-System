@@ -1,5 +1,9 @@
 # Geumyi Minecraft System
 
+## GSC 5.2.1 · Operating Mode 3.0.2 검증 후보
+
+이 브랜치에서는 운영 모드 전환, 기존 예약 작업의 소유권 판정, GSC 업그레이드 시 시작 정책 보존을 검증합니다. 독립 관리자는 `GMS_OperatingMode_v3.0.2.exe`입니다. 공개 개인용 Stable은 5.2.0입니다. [후보 사용 안내와 검증 범위](docs/releases/GSC-5.2.1-CANDIDATE.md)
+
 ## GSC 5.2.0 · 운영 모드
 
 GSC Client 왼쪽 메뉴 맨 아래 **위험 작업**에서 이 PC의 Host·Client 자동 시작 상태를 확인합니다. **운영 모드 관리자 열기**를 누르면 상세 검사와 수동 운영 전환·복원을 진행할 수 있습니다. GSC를 열지 않고 사용하려면 같은 릴리스에서 `GMS_OperatingMode_v3.0.1.exe`를 내려받으세요. [5.2.0 릴리스](https://github.com/geumyi22/Geumyi-Minecraft-System/releases/tag/gsc-v5.2.0) · [설치와 검증 범위](docs/releases/GSC-5.2.0-STABLE.md)

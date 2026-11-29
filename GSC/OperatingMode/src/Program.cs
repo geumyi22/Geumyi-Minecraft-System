@@ -11,8 +11,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("GMS Operating Mode")]
 [assembly: AssemblyProduct("GMS Operating Mode")]
 [assembly: AssemblyDescription("GMS 수동 운영 전환 및 복원")]
-[assembly: AssemblyVersion("3.0.1.0")]
-[assembly: AssemblyFileVersion("3.0.1.0")]
+[assembly: AssemblyVersion("3.0.2.0")]
+[assembly: AssemblyFileVersion("3.0.2.0")]
 [assembly: ComVisible(false)]
 
 namespace GmsMode
@@ -55,7 +55,7 @@ namespace GmsMode
         {
             Message(stage + " | " + ex.GetType().Name + " | " + ex.Message + Environment.NewLine + ex.StackTrace);
             MessageBox.Show(stage + Environment.NewLine + ex.Message + Environment.NewLine + Environment.NewLine +
-                (Location == "" ? "로그를 저장할 수 없습니다." : "진단 로그  " + Location), "GMS Operating Mode 3.0.1",
+                (Location == "" ? "로그를 저장할 수 없습니다." : "진단 로그  " + Location), "GMS Operating Mode 3.0.2",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
@@ -81,12 +81,12 @@ namespace GmsMode
                 {
                     if (!primary)
                     {
-                        MessageBox.Show("이미 실행 중인 운영 모드 관리자 창을 사용해 주세요.", "GMS Operating Mode 3.0.1");
+                        MessageBox.Show("이미 실행 중인 운영 모드 관리자 창을 사용해 주세요.", "GMS Operating Mode 3.0.2");
                         return 2;
                     }
                     try
                     {
-                        Log.Message("시작 / 3.0.1 / x64 / 관리자 " + elevated);
+                        Log.Message("시작 / 3.0.2 / x64 / 관리자 " + elevated);
                         Application.Run(new Dashboard(elevated, review));
                     }
                     finally { mutex.ReleaseMutex(); }

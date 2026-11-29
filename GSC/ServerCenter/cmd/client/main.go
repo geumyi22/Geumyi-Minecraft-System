@@ -26,7 +26,7 @@ import (
 	"unsafe"
 )
 
-const appVersion = "5.2.0"
+const appVersion = "5.2.1"
 
 // Injected only for traceable local maintenance builds; public release stays unchanged.
 var buildRevision = ""

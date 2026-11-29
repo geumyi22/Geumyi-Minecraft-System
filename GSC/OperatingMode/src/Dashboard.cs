@@ -21,6 +21,14 @@ namespace GmsMode
         public string JournalError = "";
         public bool LegacyVisibleCandidate;
         public readonly List<string> Saved = new List<string>();
+        internal IEnumerable<string> AuditLines()
+        {
+            foreach (var item in Entries.Where(e => e.Eligible))
+                yield return "시작 설정 후보 · " + item.Label + " · " + item.Change;
+            foreach (string row in Processes) yield return "실행 관찰 · " + row;
+            foreach (string note in Notes.Distinct()) yield return "확인 사항 · " + note;
+            if (Journal != null) yield return "보관된 복원 대상 " + Journal.Owned.Count + "건 · 중단 기록 " + (Journal.Pending == "" ? "없음" : Journal.Pending);
+        }
         public static string BootId()
         {
             using (var q = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
@@ -76,7 +84,7 @@ namespace GmsMode
         {
             elevated = isElevated;
             initialReview = review;
-            Text = "GMS Operating Mode 3.0.1"; Font = new Font("Malgun Gothic", 9);
+            Text = "GMS Operating Mode 3.0.2"; Font = new Font("Malgun Gothic", 9);
             AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1016, 664); MinimumSize = new Size(720, 530);
             BackColor = Color.FromArgb(244,246,249);
@@ -181,7 +189,7 @@ namespace GmsMode
         {
             bool ok = snapshot != null && snapshot.JournalError == "";
             bool pending = ok && snapshot.Journal != null && snapshot.Journal.Pending != "";
-            apply.Enabled = ok && !pending && snapshot.Entries.Any(e=>e.Eligible);
+            apply.Enabled = ok && !pending && (!elevated || snapshot.Entries.Any(e=>e.Eligible));
             restore.Enabled = ok && !pending && (!elevated || (snapshot.Journal != null && snapshot.Journal.Owned.Count > 0));
             undo.Visible = pending;
             showLegacy.Visible = snapshot != null && snapshot.LegacyVisibleCandidate;
@@ -201,6 +209,8 @@ namespace GmsMode
             status.Text = "검사 완료   ·   변경 가능 " + s.Entries.Count(e=>e.Eligible) + "건   ·   실행 관찰 " +
                 s.Processes.Count + "건   ·   확인 사항 " + s.Notes.Count + "건" + ((j != null && j.Pending != "") ? "   ·   복구 필요" : "");
             Log.Message(status.Text);
+            // Do not log raw registry values, task XML, arguments or backup contents.
+            foreach (string detail in s.AuditLines()) Log.Message(detail.Replace('\r',' ').Replace('\n',' '));
             runtime.Lines = new[]{"현재 실행 관찰"}.Concat(s.Processes.DefaultIfEmpty("검사 범위에서 발견되지 않았습니다."))
                 .Concat(new[]{"","확인 사항"}).Concat(s.Notes.Distinct().DefaultIfEmpty("추가 확인 사항 없음"))
                 .Concat(new[]{"","검사에 사용한 GMS 경로"}).Concat(s.Roots.DefaultIfEmpty("확인된 설치 경로 없음")).ToArray();
@@ -209,6 +219,8 @@ namespace GmsMode
             else
             {
                 lines.Add("보관된 복원 대상  " + j.Owned.Count + "건");
+                if (j.Owned.Count == 0 && j.Pending == "")
+                    lines.Add("현재 복원할 시작 설정이 없습니다. 수동 모드 전환을 적용하면 변경한 항목이 여기에 기록됩니다. Host 정상 종료를 실행해도 시작 설정은 유지됩니다.");
                 if (j.Pending != "") lines.Add("작업 중단 기록  " + j.Pending + " · '중단된 작업 복구'를 선택하세요.");
                 if (j.Owned.Count > 0)
                     lines.Add(j.Boot == "" || s.Boot == "" ? "부팅 시각 미확인" : j.Boot == s.Boot ?
@@ -284,22 +296,23 @@ namespace GmsMode
         }
         void Change(bool applying)
         {
-            if (!Ready()) return;
+            if (snapshot == null || busy) return;
+            if (!elevated) { OpenRequestedReview(applying ? "--review-manual" : "--review-restore"); return; }
             var s = snapshot; string title = applying ? "수동 모드 전환" : "기존 모드 복원";
             var list = applying ? s.Entries.Where(e=>e.Eligible).ToList() : s.Journal.Owned;
             string summary = applying ? "아래 시작 설정을 백업한 뒤 변경합니다. 실행 중인 서버는 별도로 정상 종료하세요." :
                 "아래 항목을 백업 시점의 상태로 복원합니다. Windows가 놓친 일정 또는 시작 조건을 즉시 실행할 수 있습니다.";
+            Log.Message(title + " · 미리보기 " + list.Count + "건");
             if (!Review(title,summary + "\r\n\r\n" + String.Join("\r\n",list.Select(e=>"• " + e.Label + "   " +
                 (applying ? e.Change : "백업값 복원") + "\r\n    " + e.Proof)) +
-                "\r\n\r\n확인 사항\r\n" + String.Join("\r\n",s.Notes),true)) return;
+                "\r\n\r\n확인 사항\r\n" + String.Join("\r\n",s.Notes),true))
+            { Log.Message(title + " · 미리보기 취소"); return; }
+            Log.Message(title + " · 사용자 적용 확인");
             int count = 0;
             Work(title,delegate {
                 using (LegacyLock()) using (disk.Lock())
                 {
-                    var j = disk.Load(); var adapter = new WindowsEntries(s.Roots);
-                    if (!applying && (s.Journal.Owned.Count != j.Owned.Count ||
-                        !s.Journal.Owned.Select(e=>e.Key()).SequenceEqual(j.Owned.Select(e=>e.Key()))))
-                        throw new IOException("백업 기록이 변경되었습니다. 다시 검사하세요.");
+                    var j = disk.LoadReviewed(s.Journal); var adapter = new WindowsEntries(s.Roots);
                     count = new Engine(disk,adapter.Read,adapter.Write).Run(j,s.Entries,s.Roots,applying,s.Boot);
                 }
             },delegate { Log.Message(title + " " + count + "건"); MessageBox.Show(this,title + " · 설정 " + count +
@@ -312,8 +325,8 @@ namespace GmsMode
                 String.Join("\r\n",snapshot.Journal.Steps.Take(snapshot.Journal.Intent).Select(e=>e.Label)),true)) return;
             Work("중단된 작업 복구",delegate {
                 using (LegacyLock()) using (disk.Lock())
-                { var j = disk.Load(); var system = new WindowsEntries(j.Roots); new Engine(disk,system.Read,system.Write).Recover(j); }
-            },RefreshScan);
+                { var j = disk.LoadReviewed(snapshot.Journal); var system = new WindowsEntries(j.Roots); new Engine(disk,system.Read,system.Write).Recover(j); }
+            },delegate { Log.Message("중단된 작업 복구 완료"); RefreshScan(); });
         }
         void Start()
         {
@@ -322,7 +335,7 @@ namespace GmsMode
         }
         void Shutdown()
         {
-            if (!Ready() || !Review("Host 정상 종료","플레이어에게 알리고 접속 종료를 확인하세요. GSC 전체 종료 API가 서버 저장과 종료를 처리합니다. GSC 버전에 따라 Agent의 정상 종료가 실패하면 Host 내부에서 Agent 종료를 강제할 수 있습니다. 독립 Velocity와 별도 서버는 각각 원래 콘솔에서 정상 종료하세요.",true)) return;
+            if (!Ready() || !Review("Host 정상 종료","플레이어에게 알리고 접속 종료를 확인하세요. GSC 전체 종료 API가 서버 저장과 종료를 처리합니다. 다음 부팅의 시작 설정을 바꾸려면 '수동 모드 전환'에서 별도로 적용하세요. GSC 버전에 따라 Agent의 정상 종료가 실패하면 Host 내부에서 Agent 종료를 강제할 수 있습니다. 독립 Velocity와 별도 서버는 각각 원래 콘솔에서 정상 종료하세요.",true)) return;
             Work("GSC 정상 종료 진행 중…",delegate {
                 using (LegacyLock()) using (disk.Lock()) RuntimeOps.Shutdown(snapshot.Roots,delegate(string step) {
                     Log.Message(step); BeginInvoke((Action)delegate { status.Text = step; });

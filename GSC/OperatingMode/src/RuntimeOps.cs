@@ -293,7 +293,10 @@ namespace GmsMode
             if (path == null || !Paths.Equals(Path.GetExtension(path), ".jar")) return false;
             string dir = Path.GetDirectoryName(path);
             if (!Accepted(dir, roots)) return false;
-            return Marker(dir, "server.properties") || Marker(dir, "velocity.toml") ||
+            string name = Path.GetFileName(path);
+            return (Marker(dir, "server.properties") &&
+                Regex.IsMatch(name, @"(?i)^(?:server|minecraft_server|paper|purpur|spigot|fabric-server-launch|forge|neoforge)(?:[-._][\w.+-]+)?\.jar$")) ||
+                (Marker(dir, "velocity.toml") && Paths.Equals(name, "velocity.jar")) ||
                 Regex.IsMatch(Path.GetFileName(path), @"(?i)^GeumyiStatusAgent(?:-[0-9.]+)?\.jar$");
         }
 
@@ -317,6 +320,55 @@ namespace GmsMode
             return false;
         }
 
+        internal sealed class ProcessRow
+        {
+            internal int Pid, Parent;
+            internal long Created;
+            internal string Name, Exe, Raw;
+            internal bool VerifiedJava, Shim, VerifiedHost;
+            internal string[] Args;
+        }
+
+        // An observed parent PID can be reused. Require both creation times and the
+        // original launch arguments before describing the Oracle shim/JDK relationship.
+        internal static string ParentEvidence(ProcessRow child, IDictionary<int,ProcessRow> processes)
+        {
+            ProcessRow parent;
+            if (!child.VerifiedJava || child.Pid == child.Parent || !processes.TryGetValue(child.Parent, out parent) ||
+                parent.Created <= 0 || child.Created <= parent.Created) return "";
+            if (parent.VerifiedHost) return "등록된 GSC Host의 직접 자식 · Host PID " + parent.Pid;
+            if (child.Shim || !parent.Shim || child.Args.Length < 2 || parent.Args.Length < 2 ||
+                !child.Args.Skip(1).SequenceEqual(parent.Args.Skip(1), StringComparer.Ordinal)) return "";
+            return "Oracle 실행기의 JDK 자식 · 실행기 PID " + parent.Pid + " · 실행 인수 일치";
+        }
+
+        static ProcessRow ProcessInfo(ManagementObject p, string[] roots)
+        {
+            var row = new ProcessRow {
+                Pid = Convert.ToInt32(p["ProcessId"], CultureInfo.InvariantCulture),
+                Parent = Convert.ToInt32(p["ParentProcessId"], CultureInfo.InvariantCulture),
+                Name = p["Name"] as string ?? "", Exe = p["ExecutablePath"] as string, Raw = p["CommandLine"] as string
+            };
+            string created = p["CreationDate"] as string;
+            if (!String.IsNullOrEmpty(created))
+            {
+                try { row.Created = ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime().Ticks; }
+                catch (ArgumentOutOfRangeException) { }
+            }
+            row.Args = WindowsOwnership.Args(row.Raw);
+            if (Paths.Equals(row.Name, HostExe))
+            {
+                string host = HostPath(row.Exe, roots);
+                row.VerifiedHost = host != null && HostArguments(row.Args, host, false);
+            }
+            if (Paths.Equals(row.Name, "java.exe") || Paths.Equals(row.Name, "javaw.exe"))
+            {
+                row.VerifiedJava = WindowsOwnership.JavaImage(row.Exe) != null;
+                row.Shim = row.VerifiedJava && WindowsOwnership.OracleShim(row.Exe);
+            }
+            return row;
+        }
+
         public static List<string> Inspect(string[] roots, List<string> notes)
         {
             var result = new List<string>();
@@ -325,42 +377,56 @@ namespace GmsMode
             try { sockets = Table(); }
             catch (Exception) { sockets = new List<TcpRow>(); Note(notes, "TCP 소유 PID를 조회하지 못해 포트 기반 관찰이 일부 누락될 수 있습니다."); }
             var owner = new WindowsOwnership(roots);
-            using (var search = new ManagementObjectSearcher("SELECT Name,ProcessId,ExecutablePath,CommandLine FROM Win32_Process WHERE Name='GeumyiServerHost.exe' OR Name='GeumyiServerCenter.exe' OR Name='java.exe' OR Name='javaw.exe' OR Name='cmd.exe' OR Name='powershell.exe' OR Name='pwsh.exe' OR Name='python.exe' OR Name='pythonw.exe'"))
-            using (var rows = search.Get())
-                foreach (ManagementObject p in rows) using (p)
+            var processes = new Dictionary<int,ProcessRow>();
+            try
+            {
+                using (var search = new ManagementObjectSearcher("SELECT Name,ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine FROM Win32_Process WHERE Name='GeumyiServerHost.exe' OR Name='GeumyiServerCenter.exe' OR Name='java.exe' OR Name='javaw.exe' OR Name='cmd.exe' OR Name='powershell.exe' OR Name='pwsh.exe' OR Name='python.exe' OR Name='pythonw.exe'"))
+                using (var rows = search.Get())
+                    foreach (ManagementObject p in rows) using (p)
+                    {
+                        try { var row = ProcessInfo(p,roots); processes[row.Pid] = row; }
+                        catch (Exception) { Note(notes, "일부 프로세스의 경로·생성 시각을 읽지 못했습니다."); }
+                    }
+            }
+            catch (Exception) { Note(notes, "Windows 프로세스 목록 조회가 제한되어 실행 관찰이 일부 누락될 수 있습니다."); }
+            foreach (ProcessRow p in processes.Values)
+            {
+                string name = p.Name;
+                int pid = p.Pid;
+                if (Paths.Equals(name, HostExe) || Paths.Equals(name, ClientExe))
                 {
-                    string name = p["Name"] as string ?? "";
-                    int pid = Convert.ToInt32(p["ProcessId"], CultureInfo.InvariantCulture);
-                    if (Paths.Equals(name, HostExe) || Paths.Equals(name, ClientExe))
-                    {
-                        string exe = Existing(p["ExecutablePath"] as string, false);
-                        string where = exe != null && Accepted(Path.GetDirectoryName(exe), roots) ? "등록 폴더에서 실행" : "설치 경로 미확인";
-                        result.Add(name + " · PID " + pid + " · " + where);
-                        continue;
-                    }
-                    string raw = p["CommandLine"] as string;
-                    if (Paths.Equals(name, "python.exe") || Paths.Equals(name, "pythonw.exe"))
-                    {
-                        if (LegacyWebProcess(WindowsOwnership.Args(raw), roots))
-                            result.Add("구형 GMS Web Manager · PID " + pid + " · 등록된 app.py 인수 확인");
-                        continue;
-                    }
-                    if (!(Paths.Equals(name, "java.exe") || Paths.Equals(name, "javaw.exe")))
-                    {
-                        if (owner.Command(raw) != null) result.Add(name + " · PID " + pid + " · 등록된 실행 대상 인수 확인");
-                        continue;
-                    }
-                    string[] args = WindowsOwnership.Args(raw);
-                    string jar = "";
-                    for (int i = 1; i + 1 < args.Length; ++i) if (args[i] == "-jar") { jar = args[i + 1]; break; }
-                    if (ProvenJar(jar, roots))
-                    { result.Add("Java · PID " + pid + " · 등록 폴더의 JAR 실행 인수 확인"); continue; }
-                    if (sockets.Any(t => t.State == 2 && t.Pid == pid && known.Ports.ContainsKey(t.Port) && Accepted(known.Ports[t.Port], roots)))
-                    { result.Add("Java · PID " + pid + " · 등록 포트 사용 중, 소유권 미확인"); continue; }
-                    if (!String.IsNullOrEmpty(jar) && !Path.IsPathRooted(jar) &&
-                        Regex.IsMatch(jar, @"(?i)^(?:velocity|paper|purpur|spigot|minecraft_server|server|GeumyiStatusAgent)(?:[-.][a-z0-9._-]+)?\.jar$"))
-                        result.Add("Java · PID " + pid + " · 상대 게임 JAR 경로, GMS 소유권 미확인");
+                    string exe = Existing(p.Exe, false);
+                    string where = exe != null && Accepted(Path.GetDirectoryName(exe), roots) ? "등록 폴더에서 실행" : "설치 경로 미확인";
+                    result.Add(name + " · PID " + pid + " · " + where);
+                    continue;
                 }
+                string raw = p.Raw;
+                if (Paths.Equals(name, "python.exe") || Paths.Equals(name, "pythonw.exe"))
+                {
+                    if (LegacyWebProcess(WindowsOwnership.Args(raw), roots))
+                        result.Add("구형 GMS Web Manager · PID " + pid + " · 등록된 app.py 인수 확인");
+                    continue;
+                }
+                if (!(Paths.Equals(name, "java.exe") || Paths.Equals(name, "javaw.exe")))
+                {
+                    if (owner.Command(raw) != null) result.Add(name + " · PID " + pid + " · 등록된 실행 대상 인수 확인");
+                    continue;
+                }
+                string[] args = p.Args;
+                string jar = "";
+                for (int i = 1; i + 1 < args.Length; ++i) if (args[i] == "-jar") { jar = args[i + 1]; break; }
+                string relation = ParentEvidence(p, processes);
+                var evidence = new List<string>();
+                if (p.VerifiedJava && ProvenJar(jar, roots)) evidence.Add("등록 폴더의 절대 JAR 경로 확인");
+                else if (Regex.IsMatch(jar, @"(?i)^(?:velocity|paper|purpur|spigot|minecraft_server|server|GeumyiStatusAgent)(?:[-.][a-z0-9._-]+)?\.jar$"))
+                    evidence.Add("상대 게임 JAR · 실행 폴더와 예약 작업 미확인");
+                var ports = sockets.Where(t => t.State == 2 && t.Pid == pid && known.Ports.ContainsKey(t.Port) &&
+                    Accepted(known.Ports[t.Port], roots)).Select(t => t.Port).Distinct().OrderBy(n => n).ToArray();
+                if (ports.Length > 0) evidence.Add("등록 포트 수신 관찰 " + String.Join(", ", ports) + " · 포트만으로 소유권 미확인");
+                if (relation != "" && (evidence.Count > 0 || processes[p.Parent].VerifiedHost)) evidence.Insert(0,relation);
+                if (evidence.Count > 0) result.Add((p.Shim ? "Oracle Java 실행기" : "Java") + " · PID " + pid + " · " + String.Join(" · ", evidence));
+                if (String.IsNullOrEmpty(raw)) Note(notes,"Java의 명령줄을 읽지 못한 프로세스가 있어 일부 실행 관계를 확인할 수 없습니다.");
+            }
             result.Sort(StringComparer.Ordinal);
             return result;
         }
@@ -494,7 +560,8 @@ namespace GmsMode
             ShutdownHost(port, token, candidate => VerifyProcess(candidate, roots), progress);
             progress("GSC Host 종료를 확인했습니다. 별도 개인 인스턴스와 Velocity는 각 관리 화면 또는 원래 콘솔에서 정상 종료하세요.");
             var notes = new List<string>();
-            foreach (string row in Inspect(roots, notes)) progress("종료 후 관찰 · " + row);
+            try { foreach (string row in Inspect(roots, notes)) progress("종료 후 관찰 · " + row); }
+            catch (Exception) { Note(notes, "종료 후 실행 목록을 읽지 못했습니다. 다시 검사해 주세요."); }
             foreach (string note in notes) progress(note);
         }
 
@@ -503,7 +570,9 @@ namespace GmsMode
         internal static void ShutdownHost(int port, string token, Action<int> verifyHost, Action<string> progress)
         {
             int pid = 0;
-            Request(port, verifyHost, token, "POST", "/api/shutdown", ref pid);
+            string accepted = Value(Request(port, verifyHost, token, "POST", "/api/shutdown", ref pid), "phase");
+            if (accepted != "stopping" && accepted != "ready")
+                throw new InvalidOperationException("GSC가 정상 종료 시작을 확인하지 않았습니다. Host의 현재 상태를 확인하세요.");
             using (var host = Process.GetProcessById(pid))
             {
                 // Hold the same process handle during every poll and the final exit.
@@ -519,8 +588,12 @@ namespace GmsMode
                     if (phase != "stopping" || timer.Elapsed > TimeSpan.FromMinutes(5))
                         throw new InvalidOperationException("GSC 종료 완료를 확인할 수 없습니다. GSC에서 현재 상태를 확인하세요.");
                 }
-                Request(port, verifyHost, token, "POST", "/api/shutdown/finish", ref pid);
+                var receipt = Request(port, verifyHost, token, "POST", "/api/shutdown/finish", ref pid);
+                object ok;
+                if (!receipt.TryGetValue("ok", out ok) || !(ok is bool) || !(bool)ok)
+                    throw new InvalidOperationException("Host의 종료 완료 응답을 확인하지 못했습니다.");
                 if (!host.WaitForExit(20000)) throw new InvalidOperationException("Host 프로세스 종료 대기 시간이 지났습니다.");
+                if (host.ExitCode != 0) throw new InvalidOperationException("Host가 오류 코드 " + host.ExitCode + "로 종료했습니다. Host 로그를 확인하세요.");
             }
         }
 
@@ -538,11 +611,12 @@ namespace GmsMode
             if (!valid) throw new InvalidOperationException("공식 GSC 서비스 실행 파일과 server.json 경로를 확인하지 못했습니다.");
             using (var service = new ServiceController(HostService))
             {
-                if (service.Status != ServiceControllerStatus.Running)
-                {
-                    if (service.Status != ServiceControllerStatus.StartPending) service.Start();
-                    service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
-                }
+                var status = service.Status;
+                if (status == ServiceControllerStatus.Running) return;
+                if (status == ServiceControllerStatus.Stopped) service.Start();
+                else if (status != ServiceControllerStatus.StartPending)
+                    throw new InvalidOperationException("Host 서비스의 현재 상태(" + status + ")를 확인한 뒤 수동 시작하세요.");
+                service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
             }
         }
     }

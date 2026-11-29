@@ -1,6 +1,6 @@
-# GSC 5.2.0 빌드
+# GSC 5.2.1 빌드
 
-GSC Host·Client·Setup은 Go로 빌드합니다. GSC Client에서 여는 Windows용 GMS Operating Mode 3.0.1은 같은 릴리스의 독립 실행 파일로도 제공됩니다. Windows x64 환경에서 빌드하며, Go 버전은 `go.mod`와 `.github/workflows/system-ci.yml`의 설정을 따르세요.
+GSC Host·Client·Setup은 Go로 빌드합니다. GSC Client에서 여는 Windows용 GMS Operating Mode 3.0.2은 같은 릴리스의 독립 실행 파일로도 제공됩니다. Windows x64 환경에서 빌드하며, Go 버전은 `go.mod`와 `.github/workflows/system-ci.yml`의 설정을 따르세요.
 
 ## 입력 파일
 
@@ -22,10 +22,10 @@ go test ./...
 go vet ./...
 ```
 
-Go의 경로를 직접 지정하려면 `-Go 'C:\경로\go.exe'`를 전달하세요. Setup의 최종 출력은 `dist/GeumyiServerCenter-v5.2.0-Setup.exe`입니다. Setup 설치 안내는 `cmd/setup/payload/README-v5.2.0.txt`에 있습니다.
+Go의 경로를 직접 지정하려면 `-Go 'C:\경로\go.exe'`를 전달하세요. Setup의 최종 출력은 `dist/GeumyiServerCenter-v5.2.1-Setup.exe`입니다. Setup 설치 안내는 `cmd/setup/payload/README-v5.2.1.txt`에 있습니다.
 
 실제 PE 페이로드 추출과 파일 롤백 회귀는 빌드 후 테스트 환경에서 `GSC5_REAL_PAYLOAD_TEST=1`을 지정해 수행합니다. Windows 서비스·설치기 E2E는 일회용 Windows CI 러너에서 실행합니다. 운영 PC에 Setup을 실행하면 서비스와 프로그램, 자동 시작 설정을 변경할 수 있습니다.
 
-## 릴리스
+## 검증 후보
 
-5.2.0 개인용 Stable 워크플로가 정확한 릴리스 커밋으로 Windows 빌드·회귀 시험을 수행합니다. 배포 키로 서명한 메타데이터와 업로드한 Draft의 파일 해시를 재검증한 후 공개합니다. [사용 방법과 업그레이드 범위](../../docs/releases/GSC-5.2.0-STABLE.md)
+후보 브랜치의 System CI가 테스트한 Windows x64 바이너리를 빌드 산출물로 제공합니다. 이 브랜치에는 Stable 게시 단계가 없습니다. 배포 ZIP에 포함된 QA 보고서와 실기기 체크리스트를 함께 확인하세요.

@@ -20,7 +20,7 @@ import (
 	"unsafe"
 )
 
-const operatingModeFile = "GMS_OperatingMode_v3.0.1.exe"
+const operatingModeFile = "GMS_OperatingMode_v3.0.2.exe"
 
 // The release build binds the Client to the sibling included by that same Setup.
 var operatingModeSHA256 string
@@ -71,7 +71,7 @@ func operatingModeStatusAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client, err := os.Executable()
-	result := operatingModeStatus{Version: "3.0.1", HostStartType: hostStartType(), ClientAutoStart: "unknown"}
+	result := operatingModeStatus{Version: "3.0.2", HostStartType: hostStartType(), ClientAutoStart: "unknown"}
 	if err == nil {
 		result.ClientAutoStart = clientRunState(client)
 		var image *os.File

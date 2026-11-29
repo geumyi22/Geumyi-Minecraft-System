@@ -31,7 +31,7 @@ func TestV5ReleaseCapabilitiesFailClosed(t *testing.T) {
 		"ok":                                      true,
 		"product":                                 "Geumyi Server Center",
 		"version":                                 appVersion,
-		"channel":                                 "stable",
+		"channel":                                 "candidate",
 		"api_compatible_major":                    float64(4),
 		"product_major":                           float64(5),
 		"gscm_version_unchanged":                  true,
