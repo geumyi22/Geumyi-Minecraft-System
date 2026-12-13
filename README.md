@@ -1,5 +1,14 @@
 # Geumyi Minecraft System
 
+> **🏁 프로젝트 종결 / PROJECT CLOSED — 2026-12-14 (KST)**
+>
+> 소유자의 결정으로 이 프로젝트의 개발·기능 추가·유지보수·신규 배포를 종료합니다. 기존 소스·릴리스·문서·검증 기록은 역사 자료로 보존하며, 아래 로드맵과 미완료 항목은 활성 개발 계획이 아닙니다. 새로운 작업을 예정하지 않습니다.
+>
+> 마지막 공개 릴리스 및 운영 이력은 아래 2026-11-26 기록을 참고하세요. 기존 서버의 수동 사용 방침과 데이터 보존 원칙은 유지됩니다. 실제 운영 PC 적용·재부팅·복구 검증이 완료됐다는 뜻은 아닙니다.
+>
+> Development has ended. Existing source, releases, and documentation remain available as historical records. No further releases or maintenance are planned.
+
+
 > **현재 기준 — 2026-11-26 (KST):** 최신 공개 Windows **개인용 Stable은 [GSC 5.2.0](https://github.com/geumyi22/Geumyi-Minecraft-System/releases/tag/gsc-v5.2.0)**입니다. 정확한 릴리스 소스 `d35de2fe0cd6e8e635fdc6425a823e8b287c305e`에서 [Windows CI 및 서명·게시 게이트 22/22](https://github.com/geumyi22/Geumyi-Minecraft-System/actions/runs/45654771656) 성공을 확인했습니다. GMS Operating Mode 3.0.1을 별도로 제공하며, Client의 **위험 작업 → GMS 운영 모드**에서 열 수 있습니다.
 >
 > **운영 안전:** 기존 상시 운영 대신 필요한 경우 수동 실행하는 운영 방침입니다. 새 설치·업그레이드는 Host 자동(지연 시작) 및 Client 시작 옵션을 다시 설정할 수 있습니다. 설치 전 백업과 [운영 설명서](https://github.com/geumyi22/Geumyi-Minecraft-System/blob/gsc-v5.2.0/docs/releases/gsc-5.2.0/OPERATORS.md)를 확인하고, 수동 운영을 유지하려면 다음 재부팅 전 다시 검사·적용하십시오.
